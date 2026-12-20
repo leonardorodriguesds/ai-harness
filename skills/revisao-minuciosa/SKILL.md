@@ -50,6 +50,8 @@ Os tipos são `equipe-contestador`, `equipe-corretor` (só com `corrigir`) e os 
 1. Abra os mesmos papéis, na mesma ordem, com `spawn_agent`; eles se acham por `list_agents`. Se houver recusa por limite de simultâneos, espere um terminar.
 2. `send_message` entrega a quem está ativo. Para acordar quem já terminou, use `followup_task`.
 
+O modelo de cada papel já vem definido: revisores e contestador no modelo forte, corretor no barato. Se o contestador devolver duas vezes a mesma correção, siga a escalada da skill `equipe`.
+
 ### 4. Conversar
 
 Cada assunto segue esta forma. Os que estão prontos ao mesmo tempo vão num envio só, porque cada mensagem acorda o colega e custa:

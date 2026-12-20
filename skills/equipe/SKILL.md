@@ -31,8 +31,25 @@ O orçamento orienta, não trava. Ao chegar nele, não abra mais agentes: termin
 | Investigador | `ecc:code-explorer`, `java-troubleshooter` | `ecc_explorer` |
 | Planejador | `ecc:planner` ou `ecc:architect` | agente do projeto, se houver, ou agente padrão |
 | Contestador | `equipe-contestador` | `equipe-contestador` |
-| Implementador | `ecc:tdd-guide` ou `equipe-corretor` | `equipe-corretor` |
+| Implementador | `ecc:tdd-guide` ou `equipe-corretor` | `equipe-corretor`; na escalada, `equipe-corretor-forte` |
 | Revisor | `ecc:<linguagem>-reviewer`, `ecc:security-reviewer`, `ecc:database-reviewer` | `equipe-revisor` com a lente |
+
+### Modelos
+
+Modelo caro pensa, planeja e revisa; modelo barato implementa e varre. O modelo de cada agente vem de `modelos/papeis.json`, já aplicado pelo instalador. `~/.harness/bin/modelos` mostra a divisão, e `~/.harness/bin/modelos uso`, o consumo.
+
+- **Sessão principal:** planeja, decide e confere. Não implementa tarefa média ou grande nem lê o código inteiro: pede ao investigador caminhos, linhas e conclusão, e abre só os trechos que decidem.
+- **Passo fechado:** o implementador recebe objetivo, arquivos, comportamento esperado, casos de erro e critério de aceite. Decisão em aberto volta para a sessão principal.
+- **Não passe `model` ao abrir um agente** que já tem papel. Passe só em agente genérico: `sonnet` para implementar, `haiku` para varrer.
+- **Varredura:** saída longa de teste, log ou busca fica com o agente, que devolve o resumo e o que falhou.
+
+Escalada, por passo:
+
+1. Na segunda devolução do contestador pelo mesmo defeito, a sessão principal refaz o diagnóstico e reescreve o passo.
+2. Se falhar de novo, só esse passo sobe de modelo: no Claude, abra o implementador com `model: opus`; no Codex, abra `equipe-corretor-forte`.
+3. O passo seguinte volta ao modelo barato. Diga no relatório o que subiu e por quê.
+
+Segurança, dados e contrato público passam sempre por um revisor, mesmo em tarefa pequena.
 
 ### Abrir
 
@@ -54,7 +71,7 @@ Pede: o que o colega deve fazer
 1. Investigador manda `DIAGNOSTICO` ao contestador, que tenta derrubar. Os dois trocam evidência até concordar ou fechar em disputa. Assuntos prontos ao mesmo tempo vão num envio só.
 2. Com a causa confirmada, o implementador faz um passo por vez, com teste que falha antes, e manda `PRONTO` ao contestador e ao revisor.
 3. Eles respondem direto ao implementador. Ele corrige ou rebate com evidência.
-4. Três idas e voltas no mesmo ponto: a sessão principal decide pela evidência e segue.
+4. Discordância que não fecha em três idas e voltas: a sessão principal decide pela evidência e segue. Correção que falha de novo segue a escalada de modelos.
 
 Agente sem terminal avisa, e a sessão principal roda o comando para ele.
 
@@ -64,7 +81,7 @@ Qualquer agente manda `MUDA-PLANO` quando o código contradiz o plano. A sessão
 
 ### Fechar
 
-Turno encerrado não é trabalho concluído. Feche quando cada id estiver aceito, refutado ou em disputa e todo `PRONTO` tiver resposta; o que estiver sem resposta, cobre uma vez de quem deve. Releia o diff e rode os testes você mesmo. Relate: o que mudou, o que a conversa entre os agentes alterou no diagnóstico ou no plano, testes rodados e o que ficou sem verificar.
+Turno encerrado não é trabalho concluído. Feche quando cada id estiver aceito, refutado ou em disputa e todo `PRONTO` tiver resposta; o que estiver sem resposta, cobre uma vez de quem deve. Releia o diff e rode os testes você mesmo. Relate: o que mudou, o que a conversa entre os agentes alterou no diagnóstico ou no plano, testes rodados, passos que subiram de modelo e o que ficou sem verificar.
 
 ## Examples
 

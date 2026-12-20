@@ -55,14 +55,18 @@ def main():
     try:
         raiz = a.raiz or RAIZ
         c = plano.Ctx(raiz, a.overlay, a.migrar_de, a.sem_plugins)
-        d = diario.Diario(c.estado, escreve=a.apply or a.desfazer, proibidas=(c.raiz, c.overlay))
-        c.sem_plugins = a.sem_plugins or (d.m.get("sem_plugins", False) and not a.com_plugins)
+        d = diario.Diario(c.estado, proibidas=(c.raiz, c.overlay))
         if not a.overlay and d.m.get("overlay"):
             c.overlay = Path(d.m["overlay"])
+        c.validar_overlay()
+        if a.apply or a.desfazer:
+            d = diario.Diario(c.estado, escreve=True, proibidas=(c.raiz, c.overlay))
+            if not a.overlay and d.m.get("overlay"):
+                c.overlay = Path(d.m["overlay"])
+            c.validar_overlay()
+        c.sem_plugins = a.sem_plugins or (d.m.get("sem_plugins", False) and not a.com_plugins)
         if nucleo.dentro_de(c.estado, (c.overlay,)):
             raise Erro(f"a pasta de estado {c.estado} fica dentro do overlay {c.overlay}")
-        if c.overlay and not c.overlay.is_dir():
-            raise Erro(f"overlay {c.overlay} não é uma pasta")
         if a.desfazer:
             return desfazer(c, d)
         if a.apply:

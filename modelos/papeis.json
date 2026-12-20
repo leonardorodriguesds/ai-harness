@@ -1,0 +1,67 @@
+{
+  "papeis": {
+    "pensar": {
+      "claude": {"model": "opus", "effort": "high"},
+      "codex": {"model": "gpt-6.3-astra", "model_reasoning_effort": "high"}
+    },
+    "revisar": {
+      "claude": {"model": "opus", "effort": "high"},
+      "codex": {"model": "gpt-6.3-astra", "model_reasoning_effort": "high"}
+    },
+    "investigar": {
+      "claude": {"model": "sonnet", "effort": "high"},
+      "codex": {"model": "gpt-6.2-sol", "model_reasoning_effort": "medium"}
+    },
+    "implementar": {
+      "claude": {"model": "sonnet", "effort": "medium"},
+      "codex": {"model": "gpt-6-luna", "model_reasoning_effort": "high"}
+    },
+    "implementar-forte": {
+      "claude": {"model": "opus", "effort": "medium"},
+      "codex": {"model": "gpt-6.2-sol", "model_reasoning_effort": "high"}
+    },
+    "varrer": {
+      "claude": {"model": "haiku", "effort": "medium"},
+      "codex": {"model": "gpt-6-luna", "model_reasoning_effort": "medium"}
+    }
+  },
+  "padrao": "implementar",
+  "agentes": {
+    "planner": "pensar",
+    "architect": "pensar",
+    "*-architect": "pensar",
+    "gan-planner": "pensar",
+    "spec-miner": "pensar",
+    "equipe-contestador": "pensar",
+    "*-reviewer": "revisar",
+    "equipe-revisor": "revisar",
+    "agent-evaluator": "revisar",
+    "gan-evaluator": "revisar",
+    "silent-failure-hunter": "revisar",
+    "pr-test-analyzer": "revisar",
+    "type-design-analyzer": "revisar",
+    "opensource-sanitizer": "revisar",
+    "code-explorer": "investigar",
+    "java-troubleshooter": "investigar",
+    "network-troubleshooter": "investigar",
+    "performance-optimizer": "investigar",
+    "mentor": "investigar",
+    "ecc_explorer": "investigar",
+    "ecc_reviewer": "revisar",
+    "ecc_docs_researcher": "varrer",
+    "tdd-guide": "implementar",
+    "equipe-corretor": "implementar",
+    "*-resolver": "implementar",
+    "e2e-runner": "implementar",
+    "refactor-cleaner": "implementar",
+    "code-simplifier": "implementar",
+    "gan-generator": "implementar",
+    "docs-lookup": "varrer",
+    "doc-updater": "varrer",
+    "comment-analyzer": "varrer",
+    "conversation-analyzer": "varrer"
+  },
+  "variantes_codex": {
+    "equipe-corretor-forte": {"de": "equipe-corretor", "papel": "implementar-forte"}
+  }
+}

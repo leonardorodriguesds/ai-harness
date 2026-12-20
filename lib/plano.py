@@ -9,6 +9,7 @@ from pathlib import Path
 
 import diario
 import nucleo
+import papeis
 from nucleo import Erro, ler, real, run, iguais
 
 MARCA_I = "<!-- harness:inicio -->"
@@ -16,6 +17,7 @@ MARCA_F = "<!-- harness:fim -->"
 CABECALHO_EXCLUDE = "# skills de projeto ligadas pelo harness\n"
 RULES_COMMON = ("agents.md", "security.md", "git-workflow.md")
 RULES_PACKS = ("java", "typescript")
+VAR_SUBAGENTE = "CLAUDE_CODE_SUBAGENT_MODEL"
 
 
 class Ctx:
@@ -29,6 +31,10 @@ class Ctx:
         self.migrar = Path(migrar).expanduser() if migrar else None
         self.sem_plugins = sem_plugins
         self.avisos, self.conflitos, self.pendencias = [], [], []
+
+    def validar_overlay(self):
+        if self.overlay and not self.overlay.is_dir():
+            raise Erro(f"overlay {self.overlay} não é uma pasta disponível")
 
     @property
     def python(self):
@@ -85,7 +91,9 @@ class Plano:
         self.arquivos, self.pastas_proj = set(), []
         nucleo.checar_build(c.raiz)
         self.tag = nucleo.tag_instalada(c.raiz)
-        self.pessoais = nucleo.agentes_pessoais(c.raiz / "agents/claude", c.overlay / "agents/claude" if c.overlay else None)
+        nucleo.checar_build(c.raiz, [self.tag])
+        self.pessoais, self.tabela = nucleo.carregar_modelos(c.raiz, c.overlay)
+        self.claude_gerado = nucleo.esperados(nucleo.vendor(c.raiz), self.pessoais, self.tabela)[1]
 
     # ---- links ----
     def _op_link(self, dst, alvo, antes=None):
@@ -119,9 +127,37 @@ class Plano:
         else:
             self._op_link(dst, alvo)
 
+    def link_agente(self, dst, alvo, origem):
+        """Link de um agent pessoal para o gerado em build/claude-agentes. É nosso o link para o .md de origem
+        (instalação anterior) e a cópia idêntica à origem ou ao gerado; o gerado ainda por escrever não é erro."""
+        dst = Path(dst)
+        chave = (real(dst.parent), dst.name)
+        if chave in self.vistos:
+            return
+        self.vistos.add(chave)
+        self.desejados.add(chave)
+        gerado = self.c.raiz / "build/claude-agentes" / origem.name
+        if dst.is_symlink():
+            atual = os.readlink(dst)
+            if atual == alvo or real(dst) == real(gerado):
+                return
+            if real(dst) in self.origens or self.c.dentro(os.path.join(os.path.dirname(dst), atual)):
+                self._op_link(dst, alvo)
+            else:
+                self.c.conflitos.append(f"{dst} já aponta para {atual}; mantido")
+        elif dst.exists():
+            dados = dst.read_bytes() if dst.is_file() else None
+            if dados is not None and dados in (origem.read_bytes(), self.claude_gerado[origem.name]):
+                self._op_link(dst, alvo)
+            else:
+                self.c.conflitos.append(f"{dst} já existe e difere do nosso; mantido")
+        else:
+            self._op_link(dst, alvo)
+
     def links(self):
         c, h = self.c, self.c.home
         pub, priv = h / ".harness", h / ".harness-privado"
+        self.origens = {real(f) for fonte in (c.raiz, c.overlay) if fonte for f in (fonte / "agents/claude").glob("*.md")}
         for dst, fonte in ((pub, c.raiz), (priv, c.overlay)):
             if fonte:
                 self.desejados.add((real(dst.parent), dst.name))
@@ -134,8 +170,8 @@ class Plano:
                 n = s.parent.name
                 for dest in (c.claude / "skills", h / ".agents/skills"):
                     self.link(dest / n, str(base / "skills" / n), s.parent)
-            for a in sorted((fonte / "agents/claude").glob("*.md")):
-                self.link(c.claude / "agents" / a.name, str(base / "agents/claude" / a.name), a)
+        for _, _, _, md in self.pessoais:
+            self.link_agente(c.claude / "agents" / md.name, str(pub / "build/claude-agentes" / md.name), md)
         v = nucleo.vendor(c.raiz)
         for n in RULES_COMMON:
             self.link(c.claude / "rules/ecc/common" / n, str(pub / "build/atual/rules/common" / n), v / "rules/common" / n)
@@ -286,7 +322,8 @@ class Plano:
 
     def settings(self):
         c = self.c
-        base = {}
+        padrao = papeis.modelo(self.tabela, self.tabela["padrao"], "claude")["model"]
+        base = {"env": {VAR_SUBAGENTE: padrao}}  # a tabela vem primeiro: o que os arquivos dizem do mesmo escalar não a troca
         for f in (c.raiz / "modelos/claude-settings.json", c.overlay / "claude-settings.json" if c.overlay else None):
             if f and f.is_file():
                 try:
@@ -294,7 +331,38 @@ class Plano:
                 except ValueError:
                     raise Erro(f"{f} inválido")
         self.json_op(c.claude / "settings.json", base)
+        self.escalar_json(c.claude / "settings.json", ["env", VAR_SUBAGENTE], padrao)
         self.json_op(c.codex / "hooks.json", {})
+
+    def nosso_json(self, dst, caminho):
+        """Último valor que NÓS pusemos nesse escalar, pelo diário (nunca pela igualdade de valores)."""
+        nosso = None
+        for o in self.d.ops:
+            if o.get("dst") != str(dst) or o.get("estado") == "pendente":
+                continue
+            if o["tipo"] == "jsonchave" and o["caminho"] == caminho:
+                nosso = o["novo"]
+            for a in o.get("adicoes", []) if o["tipo"] == "json" else []:
+                n = len(a["caminho"])
+                if "valor" in a and a["caminho"] == caminho[:n]:
+                    v = a["valor"]
+                    for k in caminho[n:]:
+                        v = v.get(k) if isinstance(v, dict) else None
+                    nosso = v if v is not None else nosso
+        return nosso
+
+    def escalar_json(self, dst, caminho, valor):
+        """Troca o escalar só se ele ainda for o que o instalador pôs; o do usuário fica, com aviso."""
+        try:
+            atual = diario._ir(json.loads(ler(dst) or "{}"), caminho)
+        except (ValueError, AttributeError):
+            return
+        if atual is None or atual == valor:
+            return
+        if atual == self.nosso_json(dst, caminho):
+            self.ops.append({"tipo": "jsonchave", "dst": str(dst), "caminho": caminho, "anterior": atual, "novo": valor})
+        else:
+            self.c.avisos.append(f"{'.'.join(caminho)} em {dst} é do usuário ({atual!r}); mantido")
 
     # ---- instruções ----
     def instrucoes(self):
@@ -323,15 +391,41 @@ class Plano:
             c.avisos.append(f"{c.codex}/AGENTS.override.md existe e tem precedência sobre o AGENTS.md instalado")
 
     # ---- config.toml do Codex ----
+    def nosso_toml(self, cfg, tabela, chave):
+        nosso = None
+        for o in self.d.ops:
+            if o["tipo"] == "tomlchave" and o["dst"] == str(cfg) and o["tabela"] == tabela and o["chave"] == chave \
+                    and o.get("estado") != "pendente":
+                nosso = o["novo"]
+        return nosso
+
+    def chaves_codex(self, cfg, texto):
+        """review_model (topo) e default_subagent_* (em [agents]): acrescenta o que falta, troca o que ainda é nosso."""
+        pad = papeis.modelo(self.tabela, self.tabela["padrao"], "codex")
+        quer = [(["agents"], "default_subagent_model", pad["model"])]
+        if pad.get("model_reasoning_effort"):
+            quer.append((["agents"], "default_subagent_reasoning_effort", pad["model_reasoning_effort"]))
+        if "revisar" in self.tabela["papeis"]:
+            quer.insert(0, (None, "review_model", papeis.modelo(self.tabela, "revisar", "codex")["model"]))
+        for tabela, chave, valor in quer:
+            atual = nucleo.toml_valor(texto, tabela, chave)
+            if atual == valor:
+                continue
+            if atual is not None and (atual is nucleo.OUTRO or atual != self.nosso_toml(cfg, tabela, chave)):
+                self.c.avisos.append(f"{chave} em {cfg} é do usuário; mantido")
+                continue
+            self.ops.append({"tipo": "tomlchave", "dst": str(cfg), "tabela": tabela, "chave": chave, "anterior": atual, "novo": valor})
+
     def config_codex(self):
         c = self.c
         cfg = c.codex / "config.toml"
         texto = ler(cfg)
         sec = nucleo.secoes(texto)
         pasta = c.raiz.resolve() / "build/codex-agentes"
-        queridos = [(n, desc, pasta / f"{n}.toml") for n, desc, _, _ in self.pessoais]
+        queridos = [(n, desc, pasta / f"{n}.toml") for n, desc, _ in nucleo.codex_pessoais(self.pessoais, self.tabela)]
         queridos += [(n, desc, pasta / f"{n.replace('_', '-')}.toml") for n, (_, desc) in nucleo.ECC_AGENTES.items()]
         nomes = {n for n, _, _ in queridos}
+        self.chaves_codex(cfg, texto)
         for nome, desc, arq in queridos:
             faixa = sec.get(("agents", nome))
             novo = nucleo.secao_agente(nome, desc, arq)
@@ -435,27 +529,18 @@ class Plano:
 
     # ---- build ----
     def build(self):
-        c, raiz, tag = self.c, self.c.raiz, self.tag
-        if not nucleo.pronto(raiz, tag):
-            c.pendencias.append(f"build/{tag} por preparar")
-        elif self.profundo and not nucleo.build_ok(raiz, tag):
-            c.pendencias.append(f"build/{tag} diverge do hash gravado no .pronto")
-        if nucleo.atual(raiz) != tag:
-            c.pendencias.append(f"build/atual não aponta para {tag}")
-        pasta = raiz / "build/codex-agentes"
-        esperados = [(f"{n}.toml", t) for n, _, t, _ in self.pessoais]
-        esperados += [(f"{n.replace('_', '-')}.toml", nucleo.toml_ecc(nucleo.vendor(raiz), n)) for n in nucleo.ECC_AGENTES]
-        for nome, texto in esperados:
-            if ler(pasta / nome) != texto:
-                c.pendencias.append(f"build/codex-agentes/{nome} por gerar")
+        self.c.pendencias += nucleo.pendencias_build(self.c.raiz, self.tag, self.pessoais, self.tabela, self.profundo)
 
     def avisos_gerais(self):
         c = self.c
         plist = c.home / "Library/LaunchAgents/com.leo.ecc-atualizar.plist"
         if ".ecc-personal" in ler(plist):
             c.avisos.append(f"{plist} ainda aponta para .ecc-personal e escreve através dos links de rules; desative-o")
-        if self.d.abertas():
-            c.avisos.append(f"diário com {len(self.d.abertas())} operação(ões) interrompida(s); a próxima execução que escreve as desfaz")
+        abertas = self.d.abertas()
+        if self.d.gerados_em_execucao:
+            abertas = [o for o in abertas if o.get("tipo") != "gerados"]
+        if abertas:
+            c.avisos.append(f"diário com {len(abertas)} operação(ões) interrompida(s); a próxima execução que escreve as desfaz")
 
 
 def planejar(c, d, profundo=False):

@@ -26,13 +26,31 @@ Skills de projeto ficam em outro repositório, ao lado deste:
 ~/.harness/bin/instalar --overlay ~/.harness-privado --apply
 ```
 
-O overlay pode ter `skills/`, `agents/claude/`, `project-skills/`, `instrucoes.md`, `claude-settings.json` e `harness.json`:
+O overlay pode ter `skills/`, `agents/claude/`, `project-skills/`, `instrucoes.md`, `claude-settings.json`, `papeis.json` e `harness.json`:
 
 ```json
 {
   "skills_de_projeto_globais": false,
   "projetos": [{"nome": "Loja", "checkout": "~/dev/loja", "skills": ["loja-testes"]}]
 }
+```
+
+## Modelo por papel
+
+Modelo caro pensa, planeja e revisa; modelo barato implementa. A divisão fica em [`modelos/papeis.json`](modelos/papeis.json) e vale para os dois clientes:
+
+| Papel | Claude Code | Codex |
+|---|---|---|
+| pensar, revisar | Opus | GPT-6.3 Astra |
+| investigar | Sonnet | GPT-6.2 Sol |
+| implementar | Sonnet | GPT-6 Luna |
+| varrer | Haiku | GPT-6 Luna |
+
+Para mudar, edite a tabela e rode `instalar --apply`. Um `papeis.json` no overlay complementa e prevalece. O modelo da sua sessão não é alterado.
+
+```bash
+~/.harness/bin/modelos      # papel e modelo de cada agent
+~/.harness/bin/modelos uso  # consumo da última sessão, por papel
 ```
 
 ## Atualizar o ECC
@@ -55,7 +73,7 @@ Se `settings.json` ou `config.toml` for um link e você apontá-lo para outro ar
 |---|---|
 | `skills/` | `equipe`, `revisao-minuciosa`, `aprendizado-guiado`, `present-solution`, `human-explain`, `ask-with-context`, `mensagem-de-negocio`, `doc-code` |
 | `agents/claude/` | contestador, corretor, revisor, mentor, troubleshooter de Java e arquiteto de agents; a versão do Codex é gerada |
-| `bin/` | instalador, atualizador, `ecc-conversa` (grafo da conversa entre agents) e hooks opcionais do RTK |
+| `bin/` | instalador, atualizador, `modelos` (papéis e consumo), `ecc-conversa` (grafo da conversa entre agents) e hooks opcionais do RTK |
 | `vendor/ecc` | ECC, numa release fixa |
 
 ## Testes
