@@ -18,6 +18,10 @@ def descrever(op):
         return f"{acao} {op['dst']}"
     if t == "json":
         return f"mesclar JSON em {op['dst']}"
+    if t == "jsonchave":
+        return f"trocar {'.'.join(op['caminho'])} em {op['dst']}"
+    if t == "tomlchave":
+        return f"{'acrescentar' if op['anterior'] is None else 'trocar'} {op['chave']} em {op['dst']}"
     return f"plugin {op['cli']}: " + "; ".join(" ".join(c) for c in op["cmds"])
 
 
@@ -35,15 +39,22 @@ def abertas_desfeitas(c, d):
 
 
 def preparar(c, d):
-    """build/<tag>, build/atual e TOMLs do Codex. Devolve o que mudou, para a volta."""
+    """build/<tag>, build/atual e agents gerados. Devolve o que mudou, para a volta."""
     raiz, tag = c.raiz, nucleo.tag_instalada(c.raiz)
-    pessoais = nucleo.agentes_pessoais(raiz / "agents/claude", c.overlay / "agents/claude" if c.overlay else None)
+    nucleo.checar_build(raiz, [tag])
+    pessoais, tabela = nucleo.carregar_modelos(raiz, c.overlay)
+    if nucleo.pendencias_build(raiz, tag, pessoais, tabela, profundo=True):  # o que vai mudar entra no diário antes
+        snap = diario.snapshot_gerados(d, raiz, [tag])
+        diario.marcar_escritas_gerados(snap, raiz, pessoais, tabela)
+        d.ops.append({"tipo": "gerados", "snap": snap, "estado": "pendente"})
+        d.salvar()
+        d.gerados_em_execucao = True
     anterior = nucleo.atual(raiz)
-    if nucleo.preparar_build(raiz, tag, pessoais, c.avisos):
+    if nucleo.preparar_build(raiz, tag, pessoais, c.avisos, tabela):
         print(f"build/{tag} preparado")
     if anterior != tag:
         nucleo.trocar_atual(raiz, tag)
-    nucleo.gerar_tomls(raiz, pessoais)
+    nucleo.gerar_agentes(raiz, pessoais, tabela)
     return anterior
 
 
@@ -70,11 +81,19 @@ def aplicar(c, d, completo=True, passo=None):
         d.m["sem_plugins"] = c.sem_plugins
         d.salvar()
         diario.rodar(ops, c, d)
+        if completo:
+            nucleo.limpar_gerados(c.raiz, p.pessoais, p.tabela, c.codex)
+            for o in d.ops[inicio:]:
+                if o["tipo"] == "gerados":
+                    diario.finalizar_gerados(o["snap"], c.raiz)
+                    o["estado"] = "feito"
+            d.salvar()
         cfg = c.codex / "config.toml"
         if any(o.get("dst", "").endswith("config.toml") for o in ops):
             ok, erro = nucleo.toml_ok(cfg)
             if not ok:
                 raise Erro(f"{cfg} ficaria inválido: {erro}")
+        d.salvar()
         return p, ops, falhas, None
     except BaseException as e:  # inclui Ctrl-C: a instalação nunca fica pela metade
         voltar_atual(c, anterior)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atualiza o ECC (submódulo vendor/ecc) e refaz o build, os TOMLs e os plugins, com volta completa.
+"""Atualiza o ECC (submódulo vendor/ecc) e refaz o build, os agents gerados e os plugins, com volta completa.
 
   ecc-atualizar                    mostra a versão instalada e a última release
   ecc-atualizar --apply [--versao vX.Y.Z]
@@ -80,10 +80,10 @@ def trocar(c, d, alvo, rede):
         raise Erro("vendor/ecc está sujo; limpe ou descarte as mudanças antes")
     origem = nucleo.tag_instalada(raiz)
     atual = nucleo.atual(raiz)
-    pessoais = nucleo.agentes_pessoais(raiz / "agents/claude", c.overlay / "agents/claude" if c.overlay else None)
-    tomls = raiz / "build/codex-agentes"
+    nucleo.checar_build(raiz, [origem, alvo])
+    pessoais, tabela = nucleo.carregar_modelos(raiz, c.overlay)
     op = {"tipo": "atualizacao", "origem": git(raiz, "rev-parse", "HEAD").stdout.strip(), "atual": atual,
-          "tomls": d.guardar(tomls) if tomls.is_dir() else None, "estado": "pendente"}
+          "gerados": diario.snapshot_gerados(d, raiz, [origem, alvo]), "estado": "pendente"}
     d.ops.append(op)
     d.salvar()
     idx = len(d.ops) - 1
@@ -93,18 +93,27 @@ def trocar(c, d, alvo, rede):
         passo("fetch")
         git(raiz, "checkout", "-q", alvo)
         passo("checkout")
+        diario.marcar_escritas_gerados(op["gerados"], raiz, pessoais, tabela, [alvo])
+        d.salvar()
         if rede:
-            nucleo.preparar_build(raiz, alvo, pessoais, c.avisos)
-        elif not nucleo.pronto(raiz, alvo):
-            raise Erro(f"build/{alvo} não está pronto; sem rede não dá para refazê-lo")
+            nucleo.preparar_build(raiz, alvo, pessoais, c.avisos, tabela)
+        else:  # sem rede: o build antigo é reparado pelo commit do submódulo se a tabela mudou depois dele
+            nucleo.sincronizar_build(raiz, alvo, tabela)
         passo("build")
         nucleo.trocar_atual(raiz, alvo)
         passo("atual")
-        nucleo.gerar_tomls(raiz, pessoais)
+        nucleo.gerar_agentes(raiz, pessoais, tabela)
+        diario.finalizar_gerados(op["gerados"], raiz)
+        d.salvar()
         passo("tomls")
-        p = plano.Plano(c, d)
-        p.plugins()
+        p = plano.planejar(c, d)  # links, settings, config e plugins: o --check final passa mesmo com a tabela mudada
         diario.rodar(p.ops, c, d)
+        ok, erro_toml = nucleo.toml_ok(c.codex / "config.toml")
+        if not ok:
+            raise Erro(f"{c.codex / 'config.toml'} ficaria inválido: {erro_toml}")
+        nucleo.limpar_gerados(raiz, p.pessoais, p.tabela, c.codex)
+        diario.finalizar_gerados(op["gerados"], raiz)
+        d.salvar()
         passo("plugins")
         pendente = plano.planejar(plano.Ctx(raiz, c.overlay, None, c.sem_plugins), d, profundo=True)
         falta = [cli.descrever(o) for o in pendente.ops] or pendente.c.pendencias
@@ -133,9 +142,15 @@ def principal():
     a = ap.parse_args()
     c = plano.Ctx(a.raiz or RAIZ)
     escreve = a.apply or a.auto or a.voltar
-    d = diario.Diario(c.estado, escreve=escreve, proibidas=(c.raiz,))
+    d = diario.Diario(c.estado, proibidas=(c.raiz,))
     if d.m.get("overlay"):
         c.overlay = Path(d.m["overlay"])
+    c.validar_overlay()
+    if escreve:
+        d = diario.Diario(c.estado, escreve=True, proibidas=(c.raiz, c.overlay))
+        if d.m.get("overlay"):
+            c.overlay = Path(d.m["overlay"])
+        c.validar_overlay()
         if nucleo.dentro_de(c.estado, (c.overlay,)):
             raise Erro(f"a pasta de estado {c.estado} fica dentro do overlay {c.overlay}")
     c.sem_plugins = d.m.get("sem_plugins", False)

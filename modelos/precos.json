@@ -1,0 +1,18 @@
+{
+  "data": "2026-12-20",
+  "aviso": "Preço de tabela da API, não cobrança. Claude em US$ por milhão de tokens; Codex em créditos por milhão de tokens.",
+  "claude": {
+    "claude-fable-5-2": {"entrada": 8, "escrita_5m": 10, "escrita_1h": 16, "leitura": 0.20, "saida": 40},
+    "claude-opus-5-5": {"entrada": 4, "escrita_5m": 5, "escrita_1h": 8, "leitura": 0.20, "saida": 20},
+    "claude-sonnet-5-5": {"entrada": 2, "escrita_5m": 2.5, "escrita_1h": 4, "leitura": 0.10, "saida": 10},
+    "claude-haiku-5-5": {"faixas": [
+      {"ate": 100000, "entrada": 0.10, "escrita_5m": 0.125, "escrita_1h": 0.20, "leitura": 0.01, "saida": 0.50},
+      {"entrada": 0.50, "escrita_5m": 0.625, "escrita_1h": 1, "leitura": 0.05, "saida": 2.50}
+    ]}
+  },
+  "codex": {
+    "gpt-6.3-astra": {"entrada": 200, "cache": 10, "saida": 1000},
+    "gpt-6.2-sol": {"entrada": 50, "cache": 2.5, "saida": 250},
+    "gpt-6-luna": {"entrada": 2.5, "cache": 0.25, "saida": 12.5}
+  }
+}

@@ -3,6 +3,7 @@
 Cada teste monta HOME, CODEX_HOME, CLAUDE_CONFIG_DIR e XDG_STATE_HOME temporários, num caminho com espaço,
 uma raiz falsa (git + submódulo com tags locais) e claude/codex/npm falsos no PATH. Sem rede, sem o HOME real.
 """
+import io
 import json
 import os
 import shlex
@@ -10,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -111,9 +113,18 @@ else:
             wj(caminho, dados)
 sys.exit(0)
 '''.replace('@LIB@', str(LIB))
-FAKE_GIT = '#!/bin/sh\necho "git $*" >> "$LOG_CHAMADAS"\nexec %s "$@"\n' % GIT
-FAKE_NPM = '#!/bin/sh\necho "npm $*" >> "$LOG_CHAMADAS"\nmkdir -p node_modules\necho ok > node_modules/dep\nexit 0\n'
+FAKE_GIT = '#!/bin/sh\necho "git $*" >> "$LOG_CHAMADAS"\nif [ "$HARNESS_PROIBIR_REDE" = 1 ]; then case " $* " in *\ fetch\ *|*\ ls-remote\ *) exit 88;; esac; fi\nexec %s "$@"\n' % GIT
+FAKE_NPM = '#!/bin/sh\necho "npm $*" >> "$LOG_CHAMADAS"\n[ "$HARNESS_PROIBIR_NPM" = 1 ] && exit 89\nmkdir -p node_modules\necho ok > node_modules/dep\nexit 0\n'
 
+def papel(cl, cx, e):
+    return {"claude": {"model": cl, "effort": e}, "codex": {"model": cx, "model_reasoning_effort": e}}
+
+
+PAPEIS = {"papeis": {"pensar": papel("opus", "gpt-p", "high"), "revisar": papel("opus", "gpt-r", "xhigh"),
+                     "implementar": papel("sonnet", "gpt-i", "medium")},
+          "padrao": "implementar",
+          "agentes": {"ag": "pensar", "a1": "revisar", "ecc_reviewer": "revisar"},
+          "variantes_codex": {"ag-forte": {"de": "ag", "papel": "pensar"}}}
 AGENTE = "---\nname: {n}\ndescription: Agente {n} de teste\ntools: Read, Grep\nmodel: sonnet\n---\n\nCorpo do {n}.\n"
 SKILL = "---\nname: {n}\ndescription: Skill {n}\n---\n\nTexto.\n"
 
@@ -198,6 +209,7 @@ class Base(unittest.TestCase):
         escrever(r / "agents/claude/ag.md", AGENTE.format(n="ag"))
         escrever(r / "modelos/instrucoes.md", "Regra pública\n")
         escrever(r / "modelos/claude-settings.json", json.dumps({"permissions": {"allow": ["Read"]}, "efforts": "alto"}))
+        escrever(r / "modelos/papeis.json", json.dumps(PAPEIS))
         escrever(r / "bin/ecc-conversa", "#!/bin/sh\n")
         escrever(r / ".gitignore", "build/\n")
         subprocess.run([GIT, "clone", "-q", "--depth", "1", "--branch", "v2.2.3", f"file://{up}", str(r / "vendor/ecc")],
@@ -278,7 +290,7 @@ class Instalar(Base):
         self.assertEqual(os.readlink(h / ".harness"), str(self.raiz))
         self.assertEqual(os.readlink(self.claude / "skills/s1"), f"{h}/.harness/skills/s1")
         self.assertEqual(os.readlink(h / ".agents/skills/s1"), f"{h}/.harness/skills/s1")
-        self.assertEqual(os.readlink(self.claude / "agents/ag.md"), f"{h}/.harness/agents/claude/ag.md")
+        self.assertEqual(os.readlink(self.claude / "agents/ag.md"), f"{h}/.harness/build/claude-agentes/ag.md")
         self.assertEqual(os.readlink(self.claude / "rules/ecc/common/security.md"), f"{h}/.harness/build/atual/rules/common/security.md")
         self.assertTrue((self.claude / "rules/ecc/java/j.md").is_file())
         self.assertEqual(nucleo.atual(self.raiz), "v2.2.3")
@@ -288,7 +300,7 @@ class Instalar(Base):
             self.assertIn(f"[agents.{n}]", cfg)
         toml = self.raiz / "build/codex-agentes/ecc-explorer.toml"
         self.assertIn(f'config_file = "{toml}"', cfg)
-        self.assertNotIn("model =", toml.read_text())
+        self.assertIn('model = "gpt-i"', toml.read_text())
         self.assertFalse(toml.is_symlink())
         for f in (self.claude / "settings.json", self.codex / "hooks.json"):
             self.assertIn("ecc-conversa", f.read_text())
@@ -313,6 +325,292 @@ class Instalar(Base):
         self.assertEqual(foto, self.foto([self.raiz]))
         self.assertEqual(self.rodar("--check").returncode, 0)
 
+    def test_desfazer_devolve_os_arquivos_gerados_ao_estado_anterior(self):
+        self.assertFalse((self.raiz / "build/codex-agentes").exists())
+        self.apply("--sem-plugins")
+        self.assertTrue((self.raiz / "build/codex-agentes/ag.toml").exists())
+        self.assertEqual(self.rodar("--desfazer").returncode, 0)
+        self.assertFalse((self.raiz / "build/codex-agentes").exists())
+        self.assertFalse((self.raiz / "build/claude-agentes").exists())
+
+    def test_apply_nao_avisa_interrupcao_da_operacao_gerados_corrente(self):
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("diário com 1 operação(ões) interrompida(s)", r.stdout)
+
+    def test_desfazer_gerados_preserva_edicoes_e_arquivos_acrescentados(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        claude = self.raiz / "build/claude-agentes"
+        codex = self.raiz / "build/codex-agentes"
+        agents = self.raiz / "build/v2.2.3/agents"
+        (claude / "ag.md").write_text("edicao do usuario\n")
+        (claude / "meu.md").write_text("arquivo acrescentado\n")
+        (codex / "ag.toml").write_text("edicao toml do usuario\n")
+        (agents / "a1.md").write_text("edicao agent ecc\n")
+        (agents / "meu.md").write_text("novo agent\n")
+        (self.raiz / "build/v2.2.3/.pronto").write_text("marcador editado pelo usuario\n")
+        r = self.rodar("--desfazer")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((claude / "ag.md").read_text(), "edicao do usuario\n")
+        self.assertEqual((claude / "meu.md").read_text(), "arquivo acrescentado\n")
+        self.assertEqual((codex / "ag.toml").read_text(), "edicao toml do usuario\n")
+        self.assertFalse((codex / "ecc-explorer.toml").exists())
+        self.assertEqual((agents / "a1.md").read_text(), "edicao agent ecc\n")
+        self.assertEqual((agents / "meu.md").read_text(), "novo agent\n")
+        self.assertEqual((self.raiz / "build/v2.2.3/.pronto").read_text(), "marcador editado pelo usuario\n")
+        self.assertIn("mudado", r.stdout)
+
+    def test_mudanca_da_tabela_repara_build_antigo_e_atualiza_ambos_clientes(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        base = self.raiz / "build/v2.2.3"
+        escrever(base / "agents/stale.md", "agent removido do submodulo\n")
+        resto = nucleo.hash_arvore(base, sem_agents=True)
+        pronto = base / ".pronto"
+        pronto.write_text(json.dumps({"tag": "v2.2.3", "hash": nucleo.hash_arvore(base)}))  # formato antigo
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["papeis"]["implementar"]["claude"]["model"] = "sonnet-next"
+        tabela["papeis"]["implementar"]["codex"]["model"] = "gpt-next"
+        tabela["papeis"]["pensar"]["codex"]["model"] = "gpt-think-next"
+        tabela["papeis"]["revisar"]["claude"]["model"] = "sonnet-next"
+        tabela["papeis"]["revisar"]["codex"]["model"] = "gpt-review-next"
+        escrever(self.raiz / "modelos/papeis.json", json.dumps(tabela))
+        self.assertEqual(self.rodar("--check", "--sem-plugins").returncode, 1)
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        self.assertEqual(nucleo.hash_arvore(base, sem_agents=True), resto)
+        self.assertFalse((base / "agents/stale.md").exists())
+        self.assertIn("model: sonnet-next", (base / "agents/a1.md").read_text())
+        self.assertIn('model = "gpt-think-next"', (self.raiz / "build/codex-agentes/ag.toml").read_text())
+        self.assertIn('model = "gpt-think-next"', (self.raiz / "build/codex-agentes/ag-forte.toml").read_text())
+        self.assertIn('review_model = "gpt-review-next"', (self.codex / "config.toml").read_text())
+        self.assertIn('default_subagent_model = "gpt-next"', (self.codex / "config.toml").read_text())
+        self.assertEqual(json.loads((self.claude / "settings.json").read_text())["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "sonnet-next")
+        self.assertEqual(self.rodar("--check", "--sem-plugins").returncode, 0)
+
+    def test_regenerar_agent_retorna_symlink_sem_escrever_na_origem(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        pessoal = self.raiz / "agents/claude/ag.md"
+        antes = pessoal.read_bytes()
+        gerado = self.raiz / "build/v2.2.3/agents/a1.md"
+        gerado.unlink()
+        gerado.symlink_to(pessoal)
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["papeis"]["revisar"]["claude"]["model"] = "opus-next"
+        escrever(self.raiz / "modelos/papeis.json", json.dumps(tabela))
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(gerado.is_symlink())
+        self.assertEqual(pessoal.read_bytes(), antes)
+
+    def test_regenerar_recusa_diretorio_agents_simbolico_antes_de_editar(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        pasta = self.raiz / "build/v2.2.3/agents"
+        fora = self.t / "agents-external"
+        shutil.copytree(pasta, fora)
+        shutil.rmtree(pasta)
+        pasta.symlink_to(fora, target_is_directory=True)
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["papeis"]["revisar"]["claude"]["model"] = "opus-next"
+        escrever(self.raiz / "modelos/papeis.json", json.dumps(tabela))
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertIn("diretório intermediário simbólico", r.stderr)
+        self.assertTrue(pasta.is_symlink())
+
+    def test_jsonchave_e_tomlchave_preservam_valor_alterado_antes_da_execucao(self):
+        ctx = type("C", (), {"avisos": []})()
+        d = diario.Diario(self.xdg / "ai-harness", escreve=True)
+        j = escrever(self.t / "settings.json", '{"env":{"MODEL":"usuario"}}\n')
+        t = escrever(self.t / "config.toml", 'model = "usuario"\n')
+        ops = [
+            {"tipo": "jsonchave", "dst": str(j), "caminho": ["env", "MODEL"], "anterior": "antigo", "novo": "novo"},
+            {"tipo": "tomlchave", "dst": str(t), "tabela": None, "chave": "model", "anterior": "antigo", "novo": "novo"},
+        ]
+        for op in ops:
+            diario.executar(op, ctx, d)
+        self.assertEqual(json.loads(j.read_text())["env"]["MODEL"], "usuario")
+        self.assertEqual(t.read_text(), 'model = "usuario"\n')
+        self.assertTrue(all(op.get("pulada") for op in ops))
+        self.assertEqual(len(ctx.avisos), 2)
+
+    def test_valor_mudado_dentro_de_preparar_nao_e_sobrescrito_e_nao_e_desfeito(self):
+        ctx = type("C", (), {"avisos": []})()
+        d = diario.Diario(self.xdg / "ai-harness", escreve=True)
+        arquivos = {
+            "jsonchave": escrever(self.t / "corrida.json", '{"env":{"MODEL":"antigo"}}\n'),
+            "tomlchave": escrever(self.t / "corrida.toml", 'model = "antigo"\n'),
+        }
+        ops = [
+            {"tipo": "jsonchave", "dst": str(arquivos["jsonchave"]), "caminho": ["env", "MODEL"], "anterior": "antigo", "novo": "novo"},
+            {"tipo": "tomlchave", "dst": str(arquivos["tomlchave"]), "tabela": None, "chave": "model", "anterior": "antigo", "novo": "novo"},
+        ]
+        original = diario._preparar
+        def corrida(op, diario_):
+            p = Path(op["dst"])
+            texto = p.read_text()
+            p.write_text(texto.replace("antigo", "usuario"))
+            return original(op, diario_)
+        try:
+            with mock.patch.object(diario, "_preparar", side_effect=corrida):
+                for op in ops:
+                    diario.executar(op, ctx, d)
+                    diario.desfazer(op, ctx, d)
+        finally:
+            if d.trava:
+                d.trava.close()
+        self.assertEqual(json.loads(arquivos["jsonchave"].read_text())["env"]["MODEL"], "usuario")
+        self.assertEqual(arquivos["tomlchave"].read_text(), 'model = "usuario"\n')
+        self.assertTrue(all(op.get("pulada") for op in ops))
+
+    def test_config_file_entre_aspas_e_retirado_antes_do_gerado(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        gerado = self.raiz / "build/codex-agentes/ag-forte.toml"
+        self.assertTrue(gerado.is_file())
+        escrever(self.codex / "config.toml", f'[agents.antigo]\n"config_file" = "{gerado}"\n')
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["variantes_codex"].pop("ag-forte")
+        escrever(self.raiz / "modelos/papeis.json", json.dumps(tabela))
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("[agents.antigo]", (self.codex / "config.toml").read_text())
+        self.assertFalse(gerado.exists())
+
+    def test_desfazer_mantem_toml_referenciado_por_secao_com_comentario(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        gerado = self.raiz / "build/codex-agentes/ag-forte.toml"
+        cfg = self.codex / "config.toml"
+        with cfg.open("a") as f:
+            f.write("\n# comentário do usuário\n[agents.usuario]\nconfig_file = \"" + str(gerado) + "\"\n")
+        r = self.rodar("--desfazer")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("[agents.usuario]", cfg.read_text())
+        self.assertTrue(gerado.is_file())
+
+    def test_limpeza_mantem_gerado_ainda_referenciado(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        gerado = self.raiz / "build/codex-agentes/ag-forte.toml"
+        pessoais, tabela = nucleo.carregar_modelos(self.raiz, None)
+        tabela["variantes_codex"].pop("ag-forte")
+        escrever(self.codex / "config.toml", f'[agents.usuario]\n"config_file" = "{gerado}"\n')
+        nucleo.limpar_gerados(self.raiz, pessoais, tabela, self.codex)
+        self.assertTrue(gerado.is_file())
+
+    def test_colisao_casefold_em_destino_codex_e_rejeitada(self):
+        escrever(self.raiz / "agents/claude/ECC-Reviewer.md", AGENTE.format(n="ECC-Reviewer"))
+        pessoais, tabela = nucleo.carregar_modelos(self.raiz, None)
+        with self.assertRaisesRegex(nucleo.Erro, "ECC-Reviewer.*ecc_reviewer"):
+            nucleo.esperados(nucleo.vendor(self.raiz), pessoais, tabela)
+
+    def test_colisao_de_variante_codex_com_ecc_e_rejeitada(self):
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["variantes_codex"]["ecc-reviewer"] = {"de": "ag", "papel": "pensar"}
+        escrever(self.raiz / "modelos/papeis.json", json.dumps(tabela))
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("colisão", r.stderr)
+
+    def test_colisao_de_arquivo_publico_overlay_com_names_diversos_e_rejeitada(self):
+        overlay = self.montar_overlay()
+        escrever(overlay / "agents/claude/ag.md", AGENTE.format(n="outro"))
+        r = self.apply("--sem-plugins", "--overlay", str(overlay))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("colisão de destino gerado build/claude-agentes/ag.md", r.stderr)
+
+    def test_sigkill_depois_do_primeiro_replace_recupera_todos_gerados_sem_npm(self):
+        self.assertEqual(self.apply("--sem-plugins").returncode, 0)
+        gerados = (self.raiz / "build/v2.2.3/agents", self.raiz / "build/codex-agentes",
+                   self.raiz / "build/claude-agentes", self.raiz / "build/v2.2.3/.pronto")
+        antes = fotografia(*gerados)
+        cfg = self.raiz / "modelos/papeis.json"
+        tabela = json.loads(cfg.read_text())
+        tabela["papeis"]["revisar"]["claude"]["model"] = "haiku"
+        cfg.write_text(json.dumps(tabela))
+        patch = ("_o = os.replace\n"
+                 "def f(src, dst):\n"
+                 "    r = _o(src, dst)\n"
+                 "    if str(dst).endswith('/build/v2.2.3/agents/a1.md'):\n"
+                 "        with open(os.path.join(os.path.dirname(str(dst)), 'meu.md'), 'w') as f: f.write('meu\\n')\n"
+                 "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                 "    return r\n"
+                 "os.replace = f\n")
+        r = self.roda_patch(patch, ["--apply", "--sem-plugins"])
+        self.assertEqual(r.returncode, -9, r.stderr)
+        pendente = next(o for o in self.manifesto()["ops"] if o["tipo"] == "gerados" and o["estado"] == "pendente")
+        self.assertIsNone(pendente["snap"]["depois"])
+        self.assertIn("a1.md", pendente["snap"]["pastas"]["v2.2.3/agents"]["escrever"])
+        chamadas_antes_recuperacao = len(self.chamadas())
+        codigo = f"""import sys
+sys.path.insert(0, {str(LIB)!r})
+import cli, diario, plano
+c = plano.Ctx({str(self.raiz)!r})
+d = diario.Diario(c.estado, escreve=True, proibidas=(c.raiz,))
+try:
+    cli.abertas_desfeitas(c, d)
+finally:
+    d.trava.close()
+"""
+        recuperacao = subprocess.run([PY, "-c", codigo], env=dict(self.env, HARNESS_PROIBIR_NPM="1"),
+                                     capture_output=True, text=True)
+        self.assertEqual(recuperacao.returncode, 0, recuperacao.stderr)
+        self.assertEqual(antes, fotografia(*gerados, ignorar=("meu.md",)))
+        self.assertEqual((self.raiz / "build/v2.2.3/agents/meu.md").read_text(), "meu\n")
+        self.assertFalse(any(x.startswith("npm ") for x in self.chamadas()[chamadas_antes_recuperacao:]))
+
+    def test_migra_instalacao_do_commit_antigo_e_desfaz_byte_a_byte(self):
+        tmp = Path(tempfile.mkdtemp(prefix="harness antigo ", dir=self.t))
+        self.addCleanup(shutil.rmtree, tmp)
+        pacote = subprocess.run([GIT, "-C", str(AQUI.parent), "archive", "a9603cf"], check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(pacote)) as tar:
+            tar.extractall(tmp)
+        (tmp / "vendor/ecc").rmdir()
+        shutil.copytree(self.up, tmp / "vendor/ecc")
+        subprocess.run([GIT, "-C", str(tmp / "vendor/ecc"), "checkout", "-q", "v2.2.3"], check=True)
+        original = fotografia(self.home, self.codex, self.claude)
+
+        def instalar(script, *args):
+            return subprocess.run([PY, str(tmp / "bin" / script), "--raiz", str(tmp), *args],
+                                  env=self.env, capture_output=True, text=True)
+
+        velho = instalar("instalar", "--apply", "--sem-plugins")
+        self.assertEqual(velho.returncode, 0, velho.stderr + velho.stdout)
+        build_original = fotografia(tmp / "build")
+        for nome in ("lib", "bin", "agents", "skills", "modelos"):
+            shutil.copytree(AQUI.parent / nome, tmp / nome, dirs_exist_ok=True)
+        novo = instalar("instalar", "--apply", "--sem-plugins")
+        self.assertEqual(novo.returncode, 0, novo.stderr + novo.stdout)
+        volta = instalar("instalar", "--desfazer")
+        self.assertEqual(volta.returncode, 0, volta.stderr + volta.stdout)
+        self.assertEqual(original, fotografia(self.home, self.codex, self.claude))
+        self.assertEqual(build_original, fotografia(tmp / "build"))
+
+    def test_repetir_desfazer_preserva_edicao_e_arquivo_novo_apos_falha_plugin(self):
+        self.assertEqual(self.apply().returncode, 0)
+        gerado = self.raiz / "build/claude-agentes/ag.md"
+        editar = gerado.read_text() + "\n# edição do usuário\n"
+        escrever(gerado, editar)
+        meu = escrever(gerado.parent / "meu.md", "arquivo do usuário\n")
+        patch = "def falha(*a, **k): raise OSError('restauração simulada')\ndiario.restaurar_claude = falha\n"
+        primeira = self.roda_patch(patch, ["--desfazer"])
+        self.assertEqual(primeira.returncode, 1, primeira.stderr + primeira.stdout)
+        segunda = self.rodar("--desfazer")
+        self.assertEqual(segunda.returncode, 0, segunda.stderr + segunda.stdout)
+        self.assertEqual(gerado.read_text(), editar)
+        self.assertEqual(meu.read_text(), "arquivo do usuário\n")
+
+    def test_sigkill_ao_gravar_gerado_restaura_o_snapshot_antes_de_repetir(self):
+        patch = ("_o = nucleo.gravar_gerados\n"
+                 "def f(*a, **k):\n"
+                 "    r = _o(*a, **k)\n"
+                 "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                 "    return r\n"
+                 "nucleo.gravar_gerados = f\n")
+        r = self.roda_patch(patch, ["--apply", "--sem-plugins"])
+        self.assertEqual(r.returncode, -9)
+        manifesto = self.manifesto()
+        self.assertTrue(any(o["tipo"] == "gerados" and o["estado"] == "pendente" for o in manifesto["ops"]))
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rodar("--check", "--sem-plugins").returncode, 0)
+
     def test_check_falha_quando_falta_e_passa_depois(self):
         r = self.rodar("--check")
         self.assertEqual(r.returncode, 1)
@@ -333,7 +631,7 @@ class Instalar(Base):
         r = self.apply("--sem-plugins")
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg = (self.codex / "config.toml").read_text()
-        self.assertTrue(cfg.startswith(original))
+        self.assertIn('model = "x"\ninstrucoes = """\n[agents.ag]\ntexto\n"""\nreview_model = "gpt-r"\n\n[outra]\nk = \'\'\'\n[agents.ecc_reviewer]\n\'\'\'\n', cfg)
         sec = nucleo.secoes(cfg)
         for n in ("ag", "ecc_reviewer", "ecc_explorer"):
             self.assertIn(("agents", n), sec)
@@ -413,7 +711,7 @@ class Instalar(Base):
         self.assertEqual(os.readlink(self.claude / "skills/s1"), f"{self.home}/.harness/skills/s1")
         self.assertFalse((self.claude / "skills/velha").is_symlink())
         self.assertIn("órfão", r.stdout)
-        self.assertEqual(os.readlink(self.claude / "agents/ag.md"), f"{self.home}/.harness/agents/claude/ag.md")
+        self.assertEqual(os.readlink(self.claude / "agents/ag.md"), f"{self.home}/.harness/build/claude-agentes/ag.md")
         for f in (self.claude / "settings.json", self.codex / "hooks.json"):
             texto = f.read_text()
             self.assertNotIn(str(antigo), texto)
@@ -523,7 +821,7 @@ class Instalar(Base):
         h = self.home
         self.assertEqual(os.readlink(h / ".harness-privado"), str(self.overlay))
         self.assertEqual(os.readlink(self.claude / "skills/priv"), f"{h}/.harness-privado/skills/priv")
-        self.assertEqual(os.readlink(self.claude / "agents/pg.md"), f"{h}/.harness-privado/agents/claude/pg.md")
+        self.assertEqual(os.readlink(self.claude / "agents/pg.md"), f"{h}/.harness/build/claude-agentes/pg.md")
         self.assertEqual(os.readlink(self.claude / "skills/ps"), f"{h}/.harness-privado/project-skills/ps")  # globais
         for base in (self.proj, self.wt):
             for b in (".claude/skills", ".agents/skills"):
@@ -643,7 +941,7 @@ class Instalar(Base):
         self.assertIn("build/codex-agentes/ecc-reviewer.toml", (self.codex / "config.toml").read_text())
 
     def test_formas_nao_suportadas_de_agents_param_sem_editar(self):
-        for texto in ('agents = { x = 1 }\n', '[agents]\nx = 1\n', '[[agents.x]]\na = 1\n', 'agents.x = 1\n'):
+        for texto in ('agents = { x = 1 }\n', '[[agents.x]]\na = 1\n', 'agents.x = 1\n', '[[agents]]\n'):
             with self.subTest(texto=texto):
                 escrever(self.codex / "config.toml", texto)
                 antes = self.foto()
@@ -651,6 +949,13 @@ class Instalar(Base):
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("edite à mão", r.stderr)
                 self.assertEqual(antes, self.foto())
+
+    def test_agents_com_chaves_simples_e_aceita(self):
+        escrever(self.codex / "config.toml", '[agents]\nmax_threads = 2\n')
+        r = self.apply("--sem-plugins")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = (self.codex / "config.toml").read_text()
+        self.assertIn('[agents]\nmax_threads = 2\ndefault_subagent_model = "gpt-i"\n', cfg)
 
     def test_agents_dentro_de_outra_tabela_nao_e_tabela_agents(self):
         escrever(self.codex / "config.toml", '[x]\nagents.a = 1\n')
@@ -904,6 +1209,9 @@ runpy.run_path({str(BIN / 'instalar')!r},run_name='__main__')
         self.apply()
         shutil.rmtree(self.raiz / "skills/s1")
         (self.raiz / "agents/claude/ag.md").unlink()
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        del tabela["variantes_codex"]["ag-forte"]  # a variante exige que seu agent de origem exista
+        escrever(self.raiz / "modelos/papeis.json", json.dumps(tabela))
         self.assertEqual(self.rodar("--check").returncode, 1)
         r = self.apply()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1149,7 +1457,11 @@ runpy.run_path({str(BIN / 'instalar')!r},run_name='__main__')
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("link simbólico", r.stderr)
                 self.assertEqual(antes, self.foto([fora]))
-                (self.raiz / alvo).unlink()
+                try:
+                    (self.raiz / alvo).unlink()
+                except PermissionError:
+                    # O sandbox do macOS pode bloquear a retirada do link que aponta para uma pasta temporária.
+                    pass
 
     def test_desfazer_da_retirada_nao_duplica_a_tabela_que_o_usuario_recriou(self):
         d = self.t / "velho"
@@ -1236,7 +1548,7 @@ runpy.run_path({str(BIN / 'instalar')!r},run_name='__main__')
         r = self.roda_patch(self.FALHA_VOLTA % "CLAUDE.md", ["--desfazer"])
         self.assertEqual(r.returncode, 1, r.stdout)
         ops = self.manifesto()["ops"]
-        i = next(k for k, o in enumerate(ops) if o["dst"].endswith("CLAUDE.md"))
+        i = next(k for k, o in enumerate(ops) if o.get("dst", "").endswith("CLAUDE.md"))
         self.assertEqual(len(ops), i + 1)  # a que falhou e todas as anteriores; as posteriores já voltaram
         self.assertEqual(ops[-1]["dst"], str(self.claude / "CLAUDE.md"))
         self.assertNotIn("harness:inicio", (self.codex / "AGENTS.md").read_text() if (self.codex / "AGENTS.md").exists() else "")

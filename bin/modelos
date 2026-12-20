@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Mostra o modelo de cada agent e o consumo da última sessão.
+
+  modelos                          tabela agent -> papel -> modelo/esforço no Claude e no Codex
+  modelos uso [--sessao ID|ARQ]    tokens da sessão mais recente do projeto atual no Claude, por modelo, papel e agent
+  modelos uso --codex              o mesmo com o rollout mais recente do Codex, em créditos
+
+Os valores são preço de tabela (modelos/precos.json), não cobrança. Nunca imprime texto de mensagem.
+"""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+RAIZ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RAIZ / "lib"))
+
+AVISO = "Valores em preço de tabela da API (modelos/precos.json), não é cobrança."
+CAMPOS = ("entrada", "escrita_5m", "escrita_1h", "leitura", "saida")
+
+
+def home():
+    return Path(os.environ.get("HOME") or os.path.expanduser("~"))
+
+
+def overlay_lembrado():
+    estado = Path(os.environ.get("XDG_STATE_HOME") or home() / ".local/state") / "ai-harness"
+    try:
+        o = json.loads((estado / "manifesto.json").read_text()).get("overlay")
+    except (OSError, ValueError):
+        return None
+    return Path(o) if o else None
+
+
+def tabela_papeis():
+    import papeis
+    return papeis, papeis.carregar(RAIZ, overlay_lembrado())
+
+
+def linhas_jsonl(arq, invalidas):
+    """Objetos JSON de cada linha; a linha inválida é ignorada e contada."""
+    with open(arq, errors="replace") as f:
+        for linha in f:
+            if not linha.strip():
+                continue
+            try:
+                o = json.loads(linha)
+            except ValueError:
+                invalidas[0] += 1
+                continue
+            if isinstance(o, dict):
+                yield o
+
+
+def num(d, k):
+    v = d.get(k) if isinstance(d, dict) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+def preco_de(precos, modelo):
+    """Entrada de preço do modelo, também com sufixo de data (claude-opus-5-5-20261001)."""
+    for chave, p in precos.items():
+        if modelo == chave or re.fullmatch(re.escape(chave) + r"-\d{8}", modelo):
+            return p
+    return None
+
+
+def custo_claude(p, t):
+    if "faixas" in p:
+        prompt = t["entrada"] + t["escrita_5m"] + t["escrita_1h"] + t["leitura"]
+        p = next((f for f in p["faixas"] if "ate" not in f or prompt <= f["ate"]), p["faixas"][-1])
+    return sum(t[c] * p[c] for c in CAMPOS) / 1e6
+
+
+def tokens_claude(u):
+    cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
+    e5, e1 = num(cc, "ephemeral_5m_input_tokens"), num(cc, "ephemeral_1h_input_tokens")
+    if not (e5 or e1):  # formato sem o detalhe: tudo vai para 5m
+        e5 = num(u, "cache_creation_input_tokens")
+    return {"entrada": num(u, "input_tokens"), "escrita_5m": e5, "escrita_1h": e1,
+            "leitura": num(u, "cache_read_input_tokens"), "saida": num(u, "output_tokens")}
+
+
+def mensagens_claude(arq, invalidas):
+    """{message.id: (modelo, tokens)}; cada id conta uma vez, vale o ÚLTIMO usage."""
+    achadas = {}
+    for i, o in enumerate(linhas_jsonl(arq, invalidas)):
+        m = o.get("message")
+        if not (isinstance(m, dict) and isinstance(m.get("usage"), dict)):
+            continue
+        achadas[m.get("id") or f"{arq}:{i}"] = (o.get("timestamp"), str(m.get("model") or "?"), tokens_claude(m["usage"]))
+    return achadas
+
+
+def timestamp_claude(valor):
+    if not isinstance(valor, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(valor.replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+
+def nome_seguro(s):
+    return s if isinstance(s, str) and re.fullmatch(r"[\w.:-]{1,80}", s) else "?"
+
+
+def pasta_projeto(cwd):
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home() / ".claude")
+    return base / "projects" / re.sub(r"[/.]", "-", str(cwd))
+
+
+def achar_sessao(sessao, cwd):
+    if sessao and Path(sessao).is_file():
+        return Path(sessao)
+    pasta = pasta_projeto(cwd)
+    if sessao:
+        arq = pasta / (sessao if sessao.endswith(".jsonl") else sessao + ".jsonl")
+        return arq if arq.is_file() else None
+    todos = sorted(pasta.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+    return todos[-1] if todos else None
+
+
+def fontes_claude(arq):
+    """[(agent, arquivo)]: a sessão principal e cada subagent (agentType do .meta.json ao lado)."""
+    fontes = [(None, arq)]
+    for sub in sorted((arq.parent / arq.stem / "subagents").glob("*.jsonl")):
+        try:
+            tipo = json.loads(sub.with_suffix(".meta.json").read_text()).get("agentType")
+        except (OSError, ValueError, AttributeError):
+            tipo = None
+        fontes.append((nome_seguro(tipo) if tipo else "(sem agent)", sub))
+    return fontes
+
+
+def somar(acc, t):
+    for c in t:
+        acc[c] = acc.get(c, 0) + t[c]
+
+
+def agregar(linhas, chave):
+    """linhas: [(agent, papel, modelo, tokens, custo|None)] -> {chave: (tokens, custo, sem_preco)}."""
+    saida = {}
+    for ag, papel, modelo, t, custo in linhas:
+        k = chave(ag, papel, modelo)
+        tok, c, sp = saida.setdefault(k, ({}, 0.0, False))
+        somar(tok, t)
+        saida[k] = (tok, c + (custo or 0), sp or custo is None)
+    return saida
+
+
+def fmt(n, casas=0):
+    return f"{n:,.{casas}f}".translate(str.maketrans(",.", ".,"))
+
+
+def imprimir(titulo, grupos, campos, rotulos, unidade):
+    print(f"\n{titulo}")
+    print("  " + "  ".join(f"{r:>10}" if i else r for i, r in enumerate(rotulos)) + f"  {unidade:>10}")
+    for k in sorted(grupos, key=str):
+        tok, custo, sp = grupos[k]
+        v = fmt(custo, 4) if not sp else ("sem preço" if not custo else fmt(custo, 4) + "+?")
+        print("  " + "  ".join([" / ".join(k) if isinstance(k, tuple) else k] + [f"{fmt(tok.get(c, 0)):>10}" for c in campos]) + f"  {v:>10}")
+
+
+def uso_claude(a):
+    arq = achar_sessao(a.sessao, Path.cwd())
+    if not arq:
+        print("nenhuma sessão do Claude encontrada para este projeto")
+        return 0
+    papeis, tabela = tabela_papeis()
+    invalidas, precos = [0], json.loads((RAIZ / "modelos/precos.json").read_text())["claude"]
+    achadas = {}
+    for ordem, (agent, f) in enumerate(fontes_claude(arq)):
+        for ident, (stamp, modelo, t) in mensagens_claude(f, invalidas).items():
+            instante = timestamp_claude(stamp)
+            anterior = achadas.get(ident)
+            if anterior is None or (instante is None and anterior[0] is None) or (instante is not None and (anterior[0] is None or instante >= anterior[0])):
+                achadas[ident] = (instante, ordem, agent, modelo, t)
+    linhas = []
+    for _, _, agent, modelo, t in achadas.values():
+        papel = "(sessão principal)" if agent is None else (papeis.papel_de(tabela, agent) or "(fora da tabela)")
+        if not any(t.values()):
+            continue
+        p = preco_de(precos, modelo)
+        linhas.append((agent or "(sessão principal)", papel, modelo, t, custo_claude(p, t) if p else None))
+    print(f"sessão: {arq.name}")
+    rot = ("entrada", "escrita 5m", "escrita 1h", "leitura", "saída")
+    imprimir("Por modelo", agregar(linhas, lambda a, p, m: m), CAMPOS, ("modelo",) + rot, "US$")
+    imprimir("Por papel", agregar(linhas, lambda a, p, m: p), CAMPOS, ("papel",) + rot, "US$")
+    imprimir("Por agent", agregar(linhas, lambda a, p, m: (a, m)), CAMPOS, ("agent / modelo",) + rot, "US$")
+    fim(invalidas, any(l[4] is None for l in linhas))
+    return 0
+
+
+def fim(invalidas, sem_preco):
+    print("\n" + AVISO)
+    if sem_preco:
+        print("Modelo sem preço em modelos/precos.json: só os tokens estão somados.")
+    if invalidas[0]:
+        print(f"{invalidas[0]} linha(s) JSON inválida(s) ignorada(s).")
+
+
+def uso_codex():
+    base = Path(os.environ.get("CODEX_HOME") or home() / ".codex") / "sessions"
+    todos = sorted(base.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)
+    if not todos:
+        print("nenhum rollout do Codex encontrado")
+        return 0
+    invalidas, precos = [0], json.loads((RAIZ / "modelos/precos.json").read_text())["codex"]
+    achadas = {}  # response_id -> (modelo, usage): o último vale
+    for i, o in enumerate(linhas_jsonl(todos[-1], invalidas)):
+        p = o.get("payload")
+        if o.get("type") == "token_usage_record" and isinstance(p, dict) and isinstance(p.get("usage"), dict):
+            achadas[p.get("response_id") or f"linha-{i}"] = (str(p.get("model") or "?"), p["usage"])
+    if not achadas:
+        print(f"rollout {todos[-1].name}: sem token_usage_record por modelo; nada a somar")
+        return 0
+    linhas = []
+    for modelo, u in achadas.values():
+        cache = min(num(u, "cached_input_tokens"), num(u, "input_tokens"))
+        t = {"entrada": num(u, "input_tokens") - cache, "cache": cache, "saida": num(u, "output_tokens")}
+        p = preco_de(precos, modelo)
+        linhas.append((None, None, modelo, t, sum(t[c] * p[c] for c in t) / 1e6 if p else None))
+    print(f"rollout: {todos[-1].name}")
+    imprimir("Por modelo", agregar(linhas, lambda a, p, m: m), ("entrada", "cache", "saida"),
+             ("modelo", "entrada", "cache lido", "saída"), "créditos")
+    print("\nEntrada exclui o cache lido; saída inclui o raciocínio. Créditos pelo preço de tabela, não é cobrança.")
+    if invalidas[0]:
+        print(f"{invalidas[0]} linha(s) JSON inválida(s) ignorada(s).")
+    if any(l[4] is None for l in linhas):
+        print("Modelo sem preço em modelos/precos.json: só os tokens estão somados.")
+    return 0
+
+
+def mostrar_tabela():
+    import nucleo
+    papeis, tabela = tabela_papeis()
+    pessoais, tabela = nucleo.carregar_modelos(RAIZ, overlay_lembrado())
+    base = Path(RAIZ) / "build/atual"
+    if not base.is_dir():
+        base = nucleo.vendor(RAIZ)
+
+    def cel_front(texto):
+        return f"{nucleo.valor_front(texto, 'model') or '?'}" + f"/{nucleo.valor_front(texto, 'effort') or '?'}"
+
+    def cel_toml(texto):
+        model = nucleo.toml_valor(texto, None, "model")
+        effort = nucleo.toml_valor(texto, None, "model_reasoning_effort")
+        return f"{model if model is not None and model is not nucleo.OUTRO else '?'}/{effort if effort is not None and effort is not nucleo.OUTRO else '?'}"
+
+    def papel(nome, texto=None):
+        achado = papeis.papel_de(tabela, nome)
+        return achado or ("(do agent)" if texto and nucleo.valor_front(texto, "model") else "(padrão)")
+
+    def codex_ecc(nome, papel_nome):
+        arquivo = nucleo.ECC_AGENTES[nome][0]
+        fonte = nucleo.vendor(RAIZ) / ".codex/agents" / f"{arquivo}.toml"
+        if not fonte.is_file():
+            return "—"
+        return cel_toml(nucleo.toml_ecc_modelo(nucleo.vendor(RAIZ), nome,
+                                              papeis.modelo(tabela, papel_nome, "codex")))
+
+    linhas = [["agent", "papel", "claude", "codex"]]
+    fontes = sorted((base / "agents").glob("*.md"))
+    nomes_ecc = set()
+    for f in fontes:
+        texto = f.read_bytes().decode()
+        nome = nucleo.valor_front(texto, "name") or f.stem
+        nomes_ecc.add(nome)
+        claude = nucleo.com_modelo_claude(texto, tabela, nome)
+        if nome in nucleo.ECC_AGENTES:
+            p = papeis.papel_de(tabela, nome) or tabela["padrao"]
+            codex = codex_ecc(nome, p)
+        else:
+            codex = "—"
+        linhas.append([nome, papel(nome, texto), cel_front(claude), codex])
+
+    pessoal_codex = {n: texto for n, _, texto in nucleo.codex_pessoais(pessoais, tabela)}
+    nomes_pessoais = {n for n, _, _, _ in pessoais}
+    for nome, _, _, md in pessoais:
+        texto = md.read_bytes().decode()
+        claude = nucleo.com_modelo_claude(texto, tabela, nome)
+        linhas.append([nome, papel(nome, texto), cel_front(claude), cel_toml(pessoal_codex[nome])])
+
+    for nome in nucleo.ECC_AGENTES:
+        if nome in nomes_ecc:
+            continue
+        p = papeis.papel_de(tabela, nome) or tabela["padrao"]
+        linhas.append([nome, papel(nome), "—", codex_ecc(nome, p)])
+
+    for nome, variante in tabela.get("variantes_codex", {}).items():
+        cod = pessoal_codex.get(nome)
+        linhas.append([f"{nome} (codex, de {variante['de']})", variante["papel"], "—", cel_toml(cod) if cod else "?/?"])
+    for pad, papel_pad in sorted(tabela.get("agentes", {}).items()):
+        if "*" not in pad:
+            continue
+        p = tabela["papeis"][papel_pad]
+        c, x = p.get("claude") or {}, p.get("codex") or {}
+        linhas.append([f"padrão: {pad}", papel_pad, f"{c.get('model', '?')}/{c.get('effort', '?')}",
+                       f"{x.get('model', '?')}/{x.get('model_reasoning_effort', '?')}"])
+    pad = tabela["papeis"][tabela["padrao"]]
+    c, x = pad.get("claude") or {}, pad.get("codex") or {}
+    linhas.append(["(padrão)", tabela["padrao"], f"{c.get('model', '?')}/{c.get('effort', '?')}",
+                   f"{x.get('model', '?')}/{x.get('model_reasoning_effort', '?')}"])
+    larg = [max(len(l[i]) for l in linhas) for i in range(4)]
+    for l in linhas:
+        print("  ".join(c.ljust(larg[i]) for i, c in enumerate(l)).rstrip())
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="modelos", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    u = sub.add_parser("uso")
+    u.add_argument("--sessao")
+    u.add_argument("--codex", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "uso":
+            return uso_codex() if a.codex else uso_claude(a)
+        return mostrar_tabela()
+    except ImportError:
+        print("modelos: lib/papeis.py ainda não existe", file=sys.stderr)
+    except Exception as e:  # Erro claro da tabela ou arquivo ilegível
+        print(f"modelos: {e}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

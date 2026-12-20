@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import signal
+import tempfile
 import time
 from pathlib import Path
 
@@ -33,6 +34,7 @@ class Diario:
             raise Erro(f"manifesto ilegível em {self.arq} ({e}); corrija-o ou remova-o à mão antes de seguir")
         self.backup = None
         self.n = 0
+        self.gerados_em_execucao = False
 
     def _pasta_estado(self):
         self.estado.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -388,6 +390,13 @@ def _escrever(op, d, r, novo, bruto):
         raise
 
 
+def _aviso_valor_mudou(op, ctx):
+    op["pulada"] = True
+    msg = f"{op['chave'] if op['tipo'] == 'tomlchave' else '.'.join(op['caminho'])} em {op['dst']} mudou antes da aplicação; valor do usuário mantido"
+    avisos = getattr(ctx, "avisos", None)
+    avisos.append(msg) if avisos is not None else print(f"aviso: {msg}")
+
+
 def executar(op, ctx, d):
     t = op["tipo"]
     if t == "link":
@@ -431,6 +440,33 @@ def executar(op, ctx, d):
         op["adicoes"] = []
         mesclar(dados, op["desejado"], [], op["adicoes"])
         _escrever(op, d, r, serializar(dados), bruto)
+    elif t == "tomlchave":
+        r, bruto = _preparar(op, d)
+        atual = nucleo.toml_valor(bruto.decode() if bruto else "", op["tabela"], op["chave"])
+        if atual != op["anterior"]:
+            _aviso_valor_mudou(op, ctx)
+            return
+        novo, info = nucleo.toml_definir(bruto.decode() if bruto else "", op["tabela"], op["chave"], op["novo"])
+        op.update(info)
+        _escrever(op, d, r, novo, bruto)
+    elif t == "jsonchave":
+        r, bruto = _preparar(op, d)
+        try:
+            atual = json.loads(bruto.decode()) if bruto and bruto.strip() else {}
+        except ValueError as e:
+            raise Erro(f"{op['dst']} ilegível: {e}")
+        pai = _ir(atual, op["caminho"][:-1])
+        existe = isinstance(pai, dict) and op["caminho"][-1] in pai
+        valor = pai[op["caminho"][-1]] if existe else None
+        if valor != op["anterior"] or (op["anterior"] is None and existe):
+            _aviso_valor_mudou(op, ctx)
+            return
+        dados = json.loads(bruto.decode()) if bruto and bruto.strip() else {}
+        pai = _ir(dados, op["caminho"][:-1])
+        if not isinstance(pai, dict):
+            raise Erro(f"{op['dst']} mudou: {'.'.join(op['caminho'][:-1])} não existe mais")
+        pai[op["caminho"][-1]] = op["novo"]
+        _escrever(op, d, r, serializar(dados), bruto)
     elif t == "plugin":
         executar_plugin(op, ctx, d)
     else:
@@ -468,6 +504,8 @@ def _variante(texto, s):
 
 
 def _desfazer_arquivo(op):
+    if op.get("pulada"):
+        return
     r = Path(real(op["dst"]))
     if op.get("nao_aplicada"):
         return _rmdirs(op.get("pastas"))
@@ -486,6 +524,18 @@ def _desfazer_arquivo(op):
         if op["criado"] and not dados:
             return r.unlink()
         return gravar(r, serializar(dados))
+    if op["tipo"] == "jsonchave":
+        dados = json.loads(texto or "{}")
+        pai = _ir(dados, op["caminho"][:-1])
+        if isinstance(pai, dict) and pai.get(op["caminho"][-1]) == op["novo"]:
+            pai[op["caminho"][-1]] = op["anterior"]
+            gravar(r, serializar(dados))
+        return
+    if op["tipo"] == "tomlchave":
+        novo = nucleo.toml_tirar(texto, op["tabela"], op["chave"], op["novo"], op["anterior"], op.get("criou_tabela", False), op.get("sep", ""))
+        if novo == texto:
+            return
+        return r.unlink() if op["criado"] and not novo.strip() else gravar(r, novo)
     if op["antigo"] and op["novo"]:
         nosso = _variante(texto, op.get("inserido", op["novo"]))
         if nosso:
@@ -527,14 +577,153 @@ def desfazer(op, ctx, d):
                 shutil.move(antes["backup"], str(dst))
         _rmdirs(op.get("pastas"))
         return []
-    if t in ("trecho", "json"):
+    if t in ("trecho", "json", "tomlchave", "jsonchave"):
         if op.get("backup") is None and not op.get("criado"):
             return []  # o diário parou antes de preparar a operação
         _desfazer_arquivo(op)
         return []
     if t == "atualizacao":
         return desfazer_atualizacao(op, ctx)
+    if t == "gerados":
+        restaurar_gerados(op["snap"], ctx.raiz, ctx.codex)
+        return []
     return desfazer_plugin(op, ctx, d)
+
+
+def _itens_gerados(raiz, tags):
+    cod, cla = nucleo.pastas_geradas(raiz)
+    itens = {"codex-agentes": cod, "claude-agentes": cla}
+    for t in tags:
+        itens[f"{t}/agents"] = Path(raiz) / "build" / t / "agents"
+        itens[f"{t}/.pronto"] = Path(raiz) / "build" / t / ".pronto"
+    return itens
+
+
+def _arquivos_gerados(nome, pasta):
+    if nome.endswith("/.pronto"):
+        return {pasta.name: pasta} if os.path.lexists(pasta) else {}
+    if nome.endswith("/agents"):
+        sufixos = (".md",)
+    else:
+        sufixos = (".toml", ".md")
+    return {p.name: p for p in pasta.glob("*") if p.is_file() or p.is_symlink() if p.suffix in sufixos} \
+        if pasta.is_dir() and not pasta.is_symlink() else {}
+
+
+def _arquivo_gerado(nome, pasta, arquivo):
+    return pasta if nome.endswith("/.pronto") else pasta / arquivo
+
+
+def _estado_gerado(p):
+    if p.is_symlink():
+        return {"link": os.readlink(p)}
+    if p.is_file():
+        return {"hash": sha_arquivo(p)}
+    return None
+
+
+def snapshot_gerados(d, raiz, tags):
+    """Guarda estado por arquivo dos gerados, sem seguir symlinks de diretórios ou arquivos."""
+    itens, pastas = _itens_gerados(raiz, tags), {}
+    for nome, pasta in itens.items():
+        if pasta.is_symlink():
+            raise Erro(f"{pasta} é um link simbólico; diretório intermediário simbólico não permitido")
+        if nome.endswith("/.pronto"):
+            antes = {}
+            if pasta.is_file():
+                antes[pasta.name] = {"backup": d.guardar_bytes(pasta.name, pasta.read_bytes()),
+                                     "modo": pasta.stat().st_mode & 0o777}
+        else:
+            antes = {}
+            for n, f in _arquivos_gerados(nome, pasta).items():
+                if f.is_symlink():
+                    antes[n] = {"link": os.readlink(f)}
+                else:
+                    antes[n] = {"backup": d.guardar_bytes(n, f.read_bytes()), "modo": f.stat().st_mode & 0o777}
+        pastas[nome] = {"existia": pasta.is_dir(), "antes": antes}
+    return {"tags": list(tags), "atual": nucleo.atual(raiz), "pastas": pastas, "depois": None}
+
+
+def marcar_escritas_gerados(snap, raiz, pessoais, tabela, tags_escritos=None):
+    """Registra os nomes que uma geração poderá escrever antes de iniciar as gravações."""
+    cod, claude = nucleo.esperados(nucleo.vendor(raiz), pessoais, tabela)
+    nomes = {"codex-agentes": set(cod), "claude-agentes": set(claude)}
+    for tag in tags_escritos if tags_escritos is not None else snap["tags"]:
+        agentes = Path(nucleo.vendor(raiz)) / "agents"
+        nomes[f"{tag}/agents"] = {p.name for p in agentes.glob("*.md")}
+        nomes[f"{tag}/.pronto"] = {".pronto"}
+    for chave, arquivos in nomes.items():
+        if chave in snap["pastas"]:
+            snap["pastas"][chave]["escrever"] = sorted(arquivos)
+
+
+def finalizar_gerados(snap, raiz):
+    """Registra por arquivo os bytes gerados pela instalação concluída."""
+    snap["depois"] = {}
+    for nome, pasta in _itens_gerados(raiz, snap["tags"]).items():
+        pre = snap["pastas"].get(nome, {}).get("antes", {})
+        atuais = _arquivos_gerados(nome, pasta)
+        snap["depois"][nome] = {n: _estado_gerado(atuais[n]) if n in atuais else None for n in set(pre) | set(atuais)}
+
+
+def _restaurar_arquivo_gerado(p, antes):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if antes is None:
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        return
+    if "link" in antes:
+        if p.is_symlink() or p.exists():
+            p.unlink()
+        os.symlink(antes["link"], p)
+        return
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".harness-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(Path(antes["backup"]).read_bytes())
+        os.chmod(tmp, antes.get("modo", 0o644))
+        os.replace(tmp, p)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def restaurar_gerados(snap, raiz, codex=None):
+    """Recupera geração incompleta; concluída, só restaura arquivos ainda iguais ao que escrevemos."""
+    interrompida = snap.get("depois") is None
+    referencias = nucleo.referencias_config(codex) if codex else set()
+    for nome, pasta in _itens_gerados(raiz, snap["tags"]).items():
+        entry = snap["pastas"].get(nome)
+        if entry is None:
+            continue
+        antes, depois = entry["antes"], (snap.get("depois") or {}).get(nome)
+        candidatos = set(antes) | set(depois or {})
+        if interrompida:
+            candidatos |= set(entry.get("escrever", []))
+        for arquivo in sorted(candidatos):
+            alvo = _arquivo_gerado(nome, pasta, arquivo)
+            atual = _estado_gerado(alvo)
+            esperado = None if depois is None else depois.get(arquivo)
+            if not interrompida and atual != esperado:
+                print(f"aviso: gerado {alvo} foi mudado depois; mantido")
+                continue
+            estado_antes = antes.get(arquivo)
+            if estado_antes is None and real(alvo) in referencias:
+                print(f"aviso: gerado {alvo} continua referenciado no config.toml; mantido")
+                continue
+            if atual != estado_antes:
+                _restaurar_arquivo_gerado(alvo, estado_antes)
+        if not entry["existia"] and pasta.is_dir() and not pasta.is_symlink():
+            try:
+                pasta.rmdir()
+            except OSError:
+                pass
+    atual = Path(raiz) / "build/atual"
+    if snap.get("atual") and (Path(raiz) / "build" / snap["atual"]).is_dir():
+        nucleo.trocar_atual(raiz, snap["atual"])
+    elif not snap.get("atual") and atual.is_symlink():
+        atual.unlink()
 
 
 def desfazer_atualizacao(op, ctx):
@@ -548,12 +737,8 @@ def desfazer_atualizacao(op, ctx):
         nucleo.trocar_atual(raiz, op["atual"])
     elif not op.get("atual") and atual.is_symlink():
         atual.unlink()  # a troca criou o link: não havia um anterior
-    pasta = raiz / "build/codex-agentes"
-    if op.get("tomls") and Path(op["tomls"]).is_dir():
-        shutil.rmtree(pasta, ignore_errors=True)
-        shutil.copytree(op["tomls"], pasta)
-    elif not op.get("tomls"):
-        shutil.rmtree(pasta, ignore_errors=True)
+    if op.get("gerados"):
+        restaurar_gerados(op["gerados"], raiz, ctx.codex)
     return falhas
 
 

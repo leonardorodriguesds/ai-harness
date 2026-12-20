@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from test_instalar import Base, GIT, fotografia  # noqa: E402
+from test_instalar import Base, GIT, PY, fotografia  # noqa: E402
+import cli  # noqa: E402
+import diario  # noqa: E402
+import plano  # noqa: E402
 
 ATUALIZAR = "ecc-atualizar"
 
@@ -70,6 +73,65 @@ class Atualizar(Base):
         self.assertEqual(self.manifesto()["plugins"]["claude"]["tag"], "v2.2.3")
         self.assertEqual(self.rodar("--check").returncode, 0)
 
+    def test_voltar_regera_build_antigo_com_tabela_nova_sem_rede_ou_npm(self):
+        self.atualizar("--apply", "--versao", "v2.2.4")
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["papeis"]["revisar"]["claude"]["model"] = "haiku"
+        (self.raiz / "modelos/papeis.json").write_text(json.dumps(tabela))
+        n = len(self.chamadas())
+        r = self.atualizar("--voltar", env={"HARNESS_PROIBIR_REDE": "1", "HARNESS_PROIBIR_NPM": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.tag_vendor(), "v2.2.3")
+        self.assertIn("model: haiku", (self.raiz / "build/v2.2.3/agents/a1.md").read_text())
+        chamadas = self.chamadas()[n:]
+        self.assertEqual(self.sem_rede(chamadas), [])
+        self.assertFalse(any(l.startswith("npm ") for l in chamadas))
+
+    def test_repetir_volta_preserva_edicao_e_arquivo_novo_apos_falha_plugin(self):
+        self.atualizar("--apply", "--versao", "v2.2.4")
+        gerado = self.raiz / "build/claude-agentes/ag.md"
+        editar = gerado.read_text() + "\n# edição do usuário\n"
+        gerado.write_text(editar)
+        meu = gerado.parent / "meu.md"
+        meu.write_text("arquivo do usuário\n")
+        patch = ("def falha(*a, **k): raise RuntimeError('plugin execução simulada')\n"
+                 "diario.executar_plugin = falha\n"
+                 "def falha_restaurar(*a, **k): raise OSError('plugin restauração simulada')\n"
+                 "diario.desfazer_plugin = falha_restaurar\n")
+        primeira = self.roda_patch(patch, ["--voltar"], script=ATUALIZAR)
+        self.assertEqual(primeira.returncode, 1, primeira.stderr + primeira.stdout)
+        codigo = f"""import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / 'lib')!r})
+import cli, diario, plano
+c = plano.Ctx({str(self.raiz)!r})
+d = diario.Diario(c.estado, escreve=True, proibidas=(c.raiz,))
+try:
+    falhas = cli.abertas_desfeitas(c, d)
+    print(falhas)
+finally:
+    d.trava.close()
+"""
+        recuperacao = subprocess.run([PY, "-c", codigo], env=self.env, capture_output=True, text=True)
+        self.assertEqual(recuperacao.returncode, 0, recuperacao.stderr)
+        self.assertIn("[]", recuperacao.stdout)
+        self.assertEqual(gerado.read_text(), editar)
+        self.assertEqual(meu.read_text(), "arquivo do usuário\n")
+
+    def test_falha_apos_limpar_variante_restaura_toml_e_registro_codex(self):
+        cfg = self.codex / "config.toml"
+        gerado = self.raiz / "build/codex-agentes/ag-forte.toml"
+        self.assertTrue(gerado.is_file())
+        self.assertIn("[agents.ag-forte]", cfg.read_text())
+        tabela = json.loads((self.raiz / "modelos/papeis.json").read_text())
+        tabela["variantes_codex"].pop("ag-forte")
+        (self.raiz / "modelos/papeis.json").write_text(json.dumps(tabela))
+        r = self.atualizar("--apply", "--versao", "v2.2.4", env={"HARNESS_FALHAR_EM": "plugins"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.tag_vendor(), "v2.2.3")
+        self.assertIn("[agents.ag-forte]", cfg.read_text())
+        self.assertTrue(gerado.is_file())
+        self.assertIn(str(gerado), cfg.read_text())
+
     def test_voltar_sem_anterior_da_erro(self):
         r = self.atualizar("--voltar")
         self.assertEqual(r.returncode, 1)
@@ -89,6 +151,38 @@ class Atualizar(Base):
                 volta = self.chamadas()[n:]
                 self.assertLessEqual(len(self.sem_rede(volta)), 2, volta)
         self.assertEqual(self.atualizar("--apply", "--versao", "v2.2.4").returncode, 0)
+
+    def test_falha_ao_preparar_build_remove_agents_e_pronto_novos(self):
+        self.assertFalse((self.raiz / "build/v2.2.4/.pronto").exists())
+        r = self.atualizar("--apply", "--versao", "v2.2.4", env={"HARNESS_FALHAR_EM": "build"})
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse((self.raiz / "build/v2.2.4/.pronto").exists())
+        self.assertFalse((self.raiz / "build/v2.2.4/agents").exists())
+
+    def test_overlay_lembrado_ausente_bloqueia_atualizador_antes_da_transacao(self):
+        overlay = self.montar_overlay()
+        self.assertEqual(self.apply("--overlay", str(overlay)).returncode, 0)
+        antes = self.estado()
+        indisponivel = overlay.with_name(overlay.name + ".temporariamente-indisponivel")
+        overlay.rename(indisponivel)
+        try:
+            r = self.atualizar("--apply", "--versao", "v2.2.4")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("overlay", r.stderr)
+            self.assertEqual(antes, self.estado())
+            self.assertEqual(self.tag_vendor(), "v2.2.3")
+        finally:
+            indisponivel.rename(overlay)
+
+    def test_atualizador_recusa_toml_final_invalido_e_reverte(self):
+        cfg = self.codex / "config.toml"
+        cfg.write_text('review_model = "a"\nreview_model = "b"\n')
+        antes = self.estado()
+        r = self.atualizar("--apply", "--versao", "v2.2.4")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("config.toml", r.stderr)
+        self.assertEqual(antes, self.estado())
+        self.assertEqual(self.tag_vendor(), "v2.2.3")
 
     def test_falha_real_do_plugin_do_claude_volta_tudo(self):
         antes = self.estado()

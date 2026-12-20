@@ -9,6 +9,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+import papeis
+
 CONVERSA_MARCA = "<!-- ecc-personal: conversa -->"
 CONVERSA = f"""
 {CONVERSA_MARCA}
@@ -105,12 +107,15 @@ def dentro_de(caminho, bases):
     return any(r == real(b) or r.startswith(real(b) + os.sep) for b in bases if b)
 
 
-def hash_arvore(base, ignorar=(".pronto",)):
+def hash_arvore(base, ignorar=(".pronto",), sem_agents=False):
+    """Hash da árvore; `sem_agents` deixa de fora agents/*.md, que a tabela de modelos regenera."""
     h = hashlib.sha256()
     base = Path(base)
     for p in sorted(base.rglob("*")):
         rel = p.relative_to(base)
-        if rel.parts[0] in ignorar or "node_modules" in rel.parts:
+        if rel.parts[0] in ignorar or "node_modules" in rel.parts or p.name.startswith(".harness-"):
+            continue
+        if sem_agents and len(rel.parts) == 2 and rel.parts[0] == "agents" and rel.suffix == ".md":
             continue
         h.update(str(rel).encode())
         if p.is_symlink():
@@ -219,11 +224,20 @@ def secoes(texto):
                 if not r:
                     raise Erro(f"config.toml: cabeçalho não reconhecido na linha {i + 1}: {s}")
                 chave, array = r
-                if chave[0] == "agents" and (array or len(chave) == 1):
+                if chave[0] == "agents" and array:
                     raise Erro(f"config.toml: forma não suportada de [agents] na linha {i + 1}; edite à mão")
                 cabs.append((chave, i))
                 tabela = chave
                 cabecalho = True
+            elif tabela == ("agents",):
+                parte = r'(?:"(?:[^"\\]|\\.)*"|\'[^\']*\'|[A-Za-z0-9_-]+)'
+                atrib = re.match(rf"\s*({parte}(?:\s*\.\s*{parte})*)\s*=\s*(.*)$", linha)
+                if atrib:
+                    chave, valor = atrib.group(1), atrib.group(2).lstrip()
+                    dotted = re.search(rf"{parte}\s*\.\s*{parte}", chave)
+                    inline = valor.startswith("{")
+                    if dotted or inline:
+                        raise Erro(f"config.toml: forma não suportada de [agents] na linha {i + 1}; edite à mão")
             elif tabela is None and re.match(r"\s*[\"']?agents[\"']?\s*[.=]", linha):
                 raise Erro(f"config.toml: `agents` fora de cabeçalho na linha {i + 1}; edite à mão")
         if not cabecalho:
@@ -242,7 +256,7 @@ def trecho_secao(texto, faixa):
 
 
 def config_file_de(trecho):
-    m = re.search(r"^\s*config_file\s*=\s*(\"(?:[^\"\\]|\\.)*\"|'[^']*')", trecho, re.M)
+    m = re.search(r"^\s*(?:config_file|\"config_file\"|'config_file')\s*=\s*(\"(?:[^\"\\]|\\.)*\"|'[^']*')", trecho, re.M)
     if not m:
         return None
     v = m.group(1)
@@ -266,10 +280,163 @@ def toml_ok(path):
     return True, ""
 
 
+# ---- TOML por chave ----------------------------------------------------------------------
+
+OUTRO = object()  # valor que não é uma string simples
+
+
+def _regiao(texto, tabela):
+    """(linhas, ini, fim) do corpo do topo (tabela None) ou da tabela; ini None se a tabela não existe."""
+    linhas = texto.splitlines(keepends=True)
+    if tabela is None:
+        ml, prof = None, 0
+        for i, l in enumerate(linhas):
+            if ml is None and prof == 0 and l.lstrip().startswith("[") and _chave(l.strip()):
+                return linhas, 0, i
+            ml, prof = _varre(l, ml, prof)
+        return linhas, 0, len(linhas)
+    f = secoes(texto).get(tuple(tabela))
+    return (linhas, f[0] + 1, f[1]) if f else (linhas, None, None)
+
+
+def _rhs(resto):
+    m = re.match(r"(\"(?:[^\"\\]|\\.)*\"|'[^']*')\s*(#.*)?$", resto)
+    if not m:
+        return OUTRO
+    v = m.group(1)
+    return json.loads(v) if v[0] == '"' else v[1:-1]
+
+
+def _achar(linhas, ini, fim, chave):
+    """(índice, valor) da primeira linha `chave = ...` da região (fora de strings e arrays), ou (None, None)."""
+    k = re.escape(chave)
+    padrao = re.compile(rf"\s*(?:\"{k}\"|'{k}'|{k})\s*=\s*(.*)$")
+    ml, prof = None, 0
+    for i in range(ini, fim):
+        m = padrao.match(linhas[i].rstrip("\r\n")) if ml is None and prof == 0 else None
+        if m:
+            return i, _rhs(m.group(1))
+        ml, prof = _varre(linhas[i], ml, prof)
+    return None, None
+
+
+def _linha_toml(linha, chave):
+    """Captura prefixo, string, comentário e fim de linha de uma chave TOML simples."""
+    k = re.escape(chave)
+    return re.match(rf"^(\s*(?:\"{k}\"|'{k}'|{k})\s*=\s*)(\"(?:[^\"\\]|\\.)*\"|'[^']*')(\s*(?:#.*)?)(\r?\n)?$", linha)
+
+
+def toml_valor(texto, tabela, chave):
+    """Valor string da chave no topo ou na tabela: None se ausente, OUTRO se não for string simples."""
+    linhas, ini, fim = _regiao(texto, tabela)
+    return None if ini is None else _achar(linhas, ini, fim, chave)[1]
+
+
+def _fim_de_linha(l):
+    return l[len(l.rstrip("\r\n")):]
+
+
+def _tem_comentario(texto):
+    aspas, escape = None, False
+    for c in texto:
+        if escape:
+            escape = False
+        elif aspas == '"' and c == "\\":
+            escape = True
+        elif aspas:
+            if c == aspas:
+                aspas = None
+        elif c in "\"'":
+            aspas = c
+        elif c == "#":
+            return True
+    return False
+
+
+def toml_definir(texto, tabela, chave, valor):
+    """Põe `chave = "valor"` no topo (antes do primeiro cabeçalho) ou na tabela. Devolve (texto, {criou_tabela, sep})."""
+    eol = "\r\n" if "\r\n" in texto else "\n"
+    nova = f"{chave} = {json.dumps(valor, ensure_ascii=False)}"
+    linhas, ini, fim = _regiao(texto, tabela)
+    if ini is None:
+        sep = "" if not texto else (eol if texto.endswith("\n") else eol * 2)
+        return texto + sep + "[" + ".".join(tabela) + "]" + eol + nova + eol, {"criou_tabela": True, "sep": sep}
+    i, _ = _achar(linhas, ini, fim, chave)
+    if i is not None:
+        m = _linha_toml(linhas[i], chave)
+        if m:
+            linhas[i] = m.group(1) + json.dumps(valor, ensure_ascii=False) + m.group(3) + (m.group(4) or "")
+        else:
+            linhas[i] = nova + (_fim_de_linha(linhas[i]) or "")
+        return "".join(linhas), {"criou_tabela": False, "sep": ""}
+    ult, ml, prof = ini - 1, None, 0  # comentários e brancos do fim da região são do usuário ou da seção seguinte
+    for j in range(ini, fim):
+        if ml or prof or (linhas[j].strip() and not linhas[j].lstrip().startswith("#")):
+            ult = j
+        ml, prof = _varre(linhas[j], ml, prof)
+    pos = ult + 1
+    if pos and not linhas[pos - 1].endswith("\n"):
+        linhas[pos - 1] += eol
+    linhas.insert(pos, nova + eol)
+    return "".join(linhas), {"criou_tabela": False, "sep": ""}
+
+
+def toml_tirar(texto, tabela, chave, novo, anterior, criou_tabela, sep):
+    """Desfaz toml_definir: só a nossa chave, e só se ainda tiver o valor que pusemos."""
+    linhas, ini, fim = _regiao(texto, tabela)
+    if ini is None:
+        return texto
+    i, v = _achar(linhas, ini, fim, chave)
+    if i is None or v != novo:
+        return texto
+    if anterior is None:
+        m = _linha_toml(linhas[i], chave)
+        if m and "#" in m.group(3):
+            indent = m.group(1)[:len(m.group(1)) - len(m.group(1).lstrip())]
+            linhas[i] = indent + m.group(3).lstrip() + (m.group(4) or "")
+        else:
+            del linhas[i]
+    else:
+        m = _linha_toml(linhas[i], chave)
+        linhas[i] = ((m.group(1) + json.dumps(anterior, ensure_ascii=False) + m.group(3) + (m.group(4) or ""))
+                     if m else f"{chave} = {json.dumps(anterior, ensure_ascii=False)}" + _fim_de_linha(linhas[i]))
+    texto = "".join(linhas)
+    f = secoes(texto).get(tuple(tabela)) if criou_tabela and tabela else None
+    if f:
+        ls = texto.splitlines(keepends=True)
+        if not _tem_comentario(ls[f[0]]) and all(not l.strip() for l in ls[f[0] + 1:f[1]]):
+            ini_rm = f[0] - 1 if sep and f[0] > 0 and not ls[f[0] - 1].strip() else f[0]
+            del ls[ini_rm:f[1]]
+            texto = "".join(ls)
+    return texto
+
+
+def toml_com_modelo(texto, cod):
+    """TOML do Codex com `model` e `model_reasoning_effort` do papel; os do topo saem, os de developer_instructions ficam."""
+    eol = "\r\n" if "\r\n" in texto else "\n"
+    linhas, _, topo = _regiao(texto, None)
+    saida, ins, ml, prof = [], None, None, 0
+    for i, l in enumerate(linhas):
+        no_topo = i < topo and ml is None and prof == 0
+        ml, prof = _varre(l, ml, prof)
+        if no_topo and any(re.match(rf"\s*(?:{k}|\"{k}\"|'{k}')\s*=", l)
+                           for k in ("model", "model_reasoning_effort")):
+            continue
+        if no_topo and ins is None and re.match(r"\s*(sandbox_mode|developer_instructions)\s*=", l):
+            ins = len(saida)
+        saida.append(l)
+    novas = [f"model = {json.dumps(cod['model'])}{eol}"]
+    if cod.get("model_reasoning_effort"):
+        novas.append(f"model_reasoning_effort = {json.dumps(cod['model_reasoning_effort'])}{eol}")
+    ins = ins or 0
+    saida[ins:ins] = novas
+    return "".join(saida)
+
+
 # ---- agents ------------------------------------------------------------------------------
 
-def ajustar(text):
-    """Acrescenta SendMessage e a seção de conversa (lógica do ecc-agents-equipe)."""
+def ajustar(text, tabela=None, nome=None):
+    """Acrescenta SendMessage e a seção de conversa (lógica do ecc-agents-equipe); com a tabela, põe também model e effort."""
     m = re.match(r"---\n(.*?)\n---\n", text, re.S)
     if not m:
         raise ValueError("sem frontmatter")
@@ -288,7 +455,58 @@ def ajustar(text):
     corpo = text[m.end():]
     if CONVERSA_MARCA not in corpo:
         corpo = corpo.rstrip() + "\n" + CONVERSA
-    return f"---\n{front}\n---\n{corpo}"
+    novo = f"---\n{front}\n---\n{corpo}"
+    return com_modelo_claude(novo, tabela, nome or valor_front(novo, "name") or "") if tabela else novo
+
+
+def _front(texto):
+    """(linhas, índice do fecho) do frontmatter, que pode usar CRLF."""
+    linhas = texto.splitlines(keepends=True)
+    if not linhas or linhas[0].rstrip("\r\n") != "---":
+        raise Erro("agent sem frontmatter")
+    fim = next((i for i in range(1, len(linhas)) if linhas[i].rstrip("\r\n") == "---"), None)
+    if fim is None:
+        raise Erro("frontmatter sem fecho")
+    return linhas, fim
+
+
+def valor_front(texto, chave):
+    linhas, fim = _front(texto)
+    for l in linhas[1:fim]:
+        m = re.match(rf"{chave}:[ \t]*(.*?)\s*$", l)
+        if m:
+            return m.group(1).strip("\"'") or None
+    return None
+
+
+def definir_front(texto, chaves):
+    """Troca (ou acrescenta antes do fecho) cada `chave: valor` do frontmatter; valor None não toca; o resto fica byte a byte."""
+    linhas, fim = _front(texto)
+    eol = _fim_de_linha(linhas[0])
+    for k, v in chaves.items():
+        if v is None:
+            continue
+        achadas = [i for i in range(1, fim) if re.match(rf"{k}:", linhas[i])]
+        if achadas:
+            linhas[achadas[0]] = f"{k}: {v}" + _fim_de_linha(linhas[achadas[0]])
+            for i in reversed(achadas[1:]):
+                del linhas[i]
+                fim -= 1
+        else:
+            linhas.insert(fim, f"{k}: {v}{eol}")
+            fim += 1
+    return "".join(linhas)
+
+
+def com_modelo_claude(texto, tabela, nome):
+    """Frontmatter com model/effort do papel; fora da tabela mantém o model que o agent declara, ou usa o papel padrão."""
+    papel = papeis.papel_de(tabela, nome)
+    if papel is None:
+        if valor_front(texto, "model"):
+            return texto
+        papel = tabela["padrao"]
+    m = papeis.modelo(tabela, papel, "claude")
+    return definir_front(texto, {"model": m["model"], "effort": m.get("effort")})
 
 
 def frontmatter(text):
@@ -327,11 +545,78 @@ def toml_ecc(base, nome):
     return "".join(l for l in linhas if not re.match(r"model\s*=", l))
 
 
+def toml_ecc_modelo(base, nome, cod):
+    """TOML do Codex de um agent do ECC com o modelo e o esforço do papel."""
+    arquivo = ECC_AGENTES[nome][0]
+    return toml_com_modelo((Path(base) / ".codex/agents" / f"{arquivo}.toml").read_text(), cod)
+
+
 # ---- build -------------------------------------------------------------------------------
 
-def checar_build(raiz):
-    for p in (Path(raiz) / "build", Path(raiz) / "build/codex-agentes"):
+VARIANTE_SUFIXO = " Versão forte, para quando o agent comum falhou duas vezes."
+
+
+def carregar_modelos(raiz, overlay):
+    """([(nome, descricao, toml, md)] dos agents pessoais, tabela de papéis fundida e validada)."""
+    pessoais = agentes_pessoais(Path(raiz) / "agents/claude", Path(overlay) / "agents/claude" if overlay else None)
+    return pessoais, papeis.carregar(raiz, overlay, [n for n, _, _, _ in pessoais])
+
+
+def papel_ou_padrao(tabela, nome):
+    return papeis.papel_de(tabela, nome) or tabela["padrao"]
+
+
+def codex_pessoais(pessoais, tabela):
+    """[(nome, descricao, toml)] dos agents pessoais e das variantes do Codex, com modelo e esforço do papel."""
+    saida = [(n, d, toml_com_modelo(t, papeis.modelo(tabela, papel_ou_padrao(tabela, n), "codex"))) for n, d, t, _ in pessoais]
+    base = {n: (d, t) for n, d, t, _ in pessoais}
+    for nome, v in tabela["variantes_codex"].items():
+        if v["de"] in base:
+            desc, toml = base[v["de"]]
+            desc += VARIANTE_SUFIXO
+            resto = "".join(toml.splitlines(keepends=True)[2:])  # as duas primeiras linhas são name e description
+            cab = f'name = {json.dumps(nome)}\ndescription = {json.dumps(desc, ensure_ascii=False)}\n'
+            saida.append((nome, desc, toml_com_modelo(cab + resto, papeis.modelo(tabela, v["papel"], "codex"))))
+    return saida
+
+
+def esperados(base, pessoais, tabela):
+    """({arquivo.toml: texto} do Codex, {arquivo.md: bytes} do Claude) que o build tem de conter."""
+    codex, fontes_codex, chaves_codex = {}, {}, {}
+    def codex_add(arquivo, origem, texto):
+        chave = arquivo.casefold()
+        if chave in chaves_codex:
+            raise Erro(f"colisão de destino gerado build/codex-agentes/{arquivo}: {chaves_codex[chave]} e {origem}")
+        chaves_codex[chave] = origem
+        codex[arquivo], fontes_codex[arquivo] = texto, origem
+    for n, _, t in codex_pessoais(pessoais, tabela):
+        codex_add(f"{n}.toml", n, t)
+    for n in ECC_AGENTES:
+        arquivo = f"{n.replace('_', '-')}.toml"
+        codex_add(arquivo, n, toml_ecc_modelo(base, n, papeis.modelo(tabela, papel_ou_padrao(tabela, n), "codex")))
+    claude, fontes_claude, chaves_claude = {}, {}, {}
+    for nome, _, _, md in pessoais:
+        chave = md.name.casefold()
+        if chave in chaves_claude:
+            raise Erro(f"colisão de destino gerado build/claude-agentes/{md.name}: {chaves_claude[chave]} e {md}")
+        claude[md.name] = com_modelo_claude(md.read_bytes().decode(), tabela, nome).encode()
+        fontes_claude[md.name], chaves_claude[chave] = md, md
+    return {k: v.encode() for k, v in codex.items()}, claude
+
+
+def pastas_geradas(raiz):
+    b = Path(raiz) / "build"
+    return b / "codex-agentes", b / "claude-agentes"
+
+
+def checar_build(raiz, tags=()):
+    b = Path(raiz) / "build"
+    paths = [b, *pastas_geradas(raiz)]
+    paths += [p for tag in tags for p in (b / tag, b / tag / "agents")]
+    for p in paths:
         if p.is_symlink():
+            if p.name == "agents":
+                raise Erro(f"{p} é um link simbólico; diretório intermediário simbólico não permitido")
             raise Erro(f"{p} é um link simbólico; o instalador só escreve numa pasta de verdade (remova o link)")
 
 
@@ -360,20 +645,119 @@ def pronto(raiz, tag):
         return None
 
 
-def build_ok(raiz, tag):
-    """True se o build existe e o hash gravado no .pronto bate com o conteúdo."""
+def hash_agents(base):
+    h = hashlib.sha256()
+    for f in sorted((Path(base) / "agents").glob("*.md")):
+        h.update(f.name.encode() + b"\0" + f.read_bytes())
+    return h.hexdigest()
+
+
+def selar(base, tag, tabela):
+    """Grava o .pronto: hash do resto, hash de agents/*.md e impressão da tabela."""
+    gravar(Path(base) / ".pronto", json.dumps({"tag": tag, "hash": hash_arvore(base, sem_agents=True),
+                                               "agentes": hash_agents(base), "tabela": papeis.impressao(tabela)}))
+
+
+def estado_build(raiz, tag, tabela, profundo=True):
+    """'ausente', 'refazer' (o resto diverge), 'agents' (só agents/*.md ou a tabela divergem) ou 'ok'."""
     p = pronto(raiz, tag)
-    return bool(p) and p.get("hash") == hash_arvore(Path(raiz) / "build" / tag)
+    if not p:
+        return "ausente"
+    base = Path(raiz) / "build" / tag
+    if "agentes" not in p:  # .pronto antigo: um hash só, para a árvore inteira
+        return "agents" if not profundo or p.get("hash") == hash_arvore(base) else "refazer"
+    if profundo and p.get("hash") != hash_arvore(base, sem_agents=True):
+        return "refazer"
+    if p.get("tabela") != papeis.impressao(tabela) or (profundo and p.get("agentes") != hash_agents(base)):
+        return "agents"
+    return "ok"
 
 
-def preparar_build(raiz, tag, pessoais, avisos):
+def pendencias_build(raiz, tag, pessoais, tabela, profundo=False):
+    raiz, out = Path(raiz), []
+    est = estado_build(raiz, tag, tabela, profundo)
+    if est == "ausente":
+        out.append(f"build/{tag} por preparar")
+    elif est == "refazer":
+        out.append(f"build/{tag} diverge do hash gravado no .pronto")
+    elif est == "agents":
+        out.append(f"build/{tag}/agents diverge da tabela de modelos ou do hash gravado; por regenerar")
+    if atual(raiz) != tag:
+        out.append(f"build/atual não aponta para {tag}")
+    for pasta, itens in zip(pastas_geradas(raiz), esperados(vendor(raiz), pessoais, tabela)):
+        for nome, dados in itens.items():
+            if not (pasta / nome).is_file() or (pasta / nome).read_bytes() != dados:
+                out.append(f"build/{pasta.name}/{nome} por gerar")
+        out += [f"build/{pasta.name}/{f.name} por retirar" for f in sobras(pasta, itens)]
+    return out
+
+
+def _extrair(tar, destino):
+    with tarfile.open(tar) as t:
+        for m in t.getmembers():
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise Erro(f"caminho suspeito no arquivo do ECC: {m.name}")
+        t.extractall(destino)
+
+
+def _ajustar_pasta(pasta, tabela):
+    for f in sorted((Path(pasta) / "agents").glob("*.md")):
+        texto = f.read_text()
+        m = re.search(r"^name:[ \t]*[\"']?([^\"'\r\n]*)", texto, re.M)
+        try:
+            novo = ajustar(texto, tabela, (m.group(1).strip() if m else "") or f.stem)
+        except ValueError as e:
+            raise Erro(f"agent do ECC {f.name}: {e}")
+        f.write_text(novo)
+
+
+def regenerar_agents(raiz, tag, tabela):
+    """Refaz só build/<tag>/agents/*.md a partir do commit do submódulo (git archive local, sem rede nem npm)."""
+    base = Path(raiz) / "build" / tag
+    destino = base / "agents"
+    for p in (Path(raiz) / "build", base, destino):
+        if p.is_symlink():
+            raise Erro(f"{p} é um link simbólico; não dá para regenerar agents com diretório intermediário simbólico")
+    # marcador antes do primeiro arquivo: um SIGKILL no meio deixa o .pronto dizendo que o resto está bom e agents não
+    gravar(base / ".pronto", json.dumps({"tag": tag, "hash": hash_arvore(base, sem_agents=True), "agentes": "", "tabela": ""}))
+    with tempfile.TemporaryDirectory() as d:
+        tar = Path(d) / "a.tar"
+        r = run(["git", "-C", str(vendor(raiz)), "archive", "--format=tar", "-o", str(tar), "HEAD", "agents"])
+        if r.returncode:
+            raise Erro(f"git archive falhou: {r.stderr.strip()}")
+        _extrair(tar, Path(d) / "x")
+        _ajustar_pasta(Path(d) / "x", tabela)
+        agentes = sorted((Path(d) / "x/agents").glob("*.md"))
+        nomes = {f.name for f in agentes}
+        for f in destino.glob("*.md"):
+            if f.name not in nomes:
+                f.unlink()
+        gravar_gerados(destino, {f.name: f.read_bytes() for f in agentes})
+    selar(base, tag, tabela)
+
+
+def sincronizar_build(raiz, tag, tabela):
+    """Build já pronto (sem rede): confere a tabela e repara agents/*.md se ela mudou."""
+    checar_build(raiz, [tag])
+    est = estado_build(raiz, tag, tabela)
+    if est == "agents":
+        regenerar_agents(raiz, tag, tabela)
+    elif est != "ok":
+        raise Erro(f"build/{tag} não está pronto ou diverge do hash gravado; sem rede não dá para refazê-lo")
+
+
+def preparar_build(raiz, tag, pessoais, avisos, tabela):
     """Cria build/<tag> a partir do submódulo; devolve False se já estava pronto (sem rede, sem refazer)."""
     raiz = Path(raiz)
-    checar_build(raiz)
+    checar_build(raiz, [tag])
     dest = raiz / "build" / tag
-    if pronto(raiz, tag):
-        if build_ok(raiz, tag):
-            return False
+    est = estado_build(raiz, tag, tabela)
+    if est == "ok":
+        return False
+    if est == "agents":
+        regenerar_agents(raiz, tag, tabela)
+        return True
+    if est == "refazer":
         avisos.append(f"build/{tag} diverge do hash gravado; refeito")
     (raiz / "build").mkdir(exist_ok=True)
     tmp = raiz / "build" / f".tmp-{tag}-{os.getpid()}"
@@ -384,17 +768,8 @@ def preparar_build(raiz, tag, pessoais, avisos):
         if r.returncode:
             raise Erro(f"git archive falhou: {r.stderr.strip()}")
         tmp.mkdir()
-        with tarfile.open(tar) as t:
-            for m in t.getmembers():
-                if m.name.startswith("/") or ".." in Path(m.name).parts:
-                    raise Erro(f"caminho suspeito no arquivo do ECC: {m.name}")
-            t.extractall(tmp)
-        for f in sorted((tmp / "agents").glob("*.md")):
-            try:
-                novo = ajustar(f.read_text())
-            except ValueError as e:
-                raise Erro(f"agent do ECC {f.name}: {e}")
-            f.write_text(novo)
+        _extrair(tar, tmp)
+        _ajustar_pasta(tmp, tabela)
         if (tmp / "package.json").exists() and (tmp / "package-lock.json").exists():
             if shutil.which("npm"):
                 r = run(["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=str(tmp))
@@ -403,7 +778,7 @@ def preparar_build(raiz, tag, pessoais, avisos):
             else:
                 avisos.append("npm ausente: dependências do ECC não instaladas no build")
         validar_pessoais(tmp, pessoais, avisos)
-        (tmp / ".pronto").write_text(json.dumps({"tag": tag, "hash": hash_arvore(tmp)}))
+        selar(tmp, tag, tabela)
         shutil.rmtree(dest, ignore_errors=True)
         os.rename(tmp, dest)
     finally:
@@ -448,19 +823,58 @@ def trocar_atual(raiz, tag):
     os.replace(tmp, b / "atual")
 
 
-def gerar_tomls(raiz, pessoais):
-    """build/codex-agentes/*.toml: pessoais e os três do ECC. Só escreve o que mudou; devolve os nomes escritos."""
-    pasta = Path(raiz) / "build/codex-agentes"
+def sobras(pasta, itens):
+    """Arquivos gerados antigos (.toml e .md) que a tabela ou a raiz não pedem mais."""
+    return [f for f in sorted(Path(pasta).glob("*")) if f.suffix in (".toml", ".md") and f.name not in itens] if Path(pasta).is_dir() else []
+
+
+def gravar_gerados(pasta, itens):
+    """Escreve de forma atômica só o que mudou; um link no lugar do arquivo é trocado, não seguido. Devolve os nomes escritos."""
+    pasta = Path(pasta)
     pasta.mkdir(parents=True, exist_ok=True)
     escritos = []
-    itens = [(f"{n}.toml", t) for n, _, t, _ in pessoais]
-    itens += [(f"{n.replace('_', '-')}.toml", toml_ecc(Path(raiz) / "build/atual", n)) for n in ECC_AGENTES]
-    for nome, texto in itens:
+    for nome, dados in itens.items():
         f = pasta / nome
-        if f.is_symlink() or not f.is_file() or ler(f) != texto:
-            fd, tmp = tempfile.mkstemp(dir=str(pasta), prefix=".toml-")
-            with os.fdopen(fd, "w", newline="") as out:
-                out.write(texto)
-            os.replace(tmp, f)  # troca o arquivo (ou o link) em vez de seguir o link para fora de build/
+        if f.is_symlink() or not f.is_file() or f.read_bytes() != dados:
+            fd, tmp = tempfile.mkstemp(dir=str(pasta), prefix=".harness-")
+            with os.fdopen(fd, "wb") as out:
+                out.write(dados)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, f)
             escritos.append(nome)
     return escritos
+
+
+def gerar_agentes(raiz, pessoais, tabela):
+    """build/codex-agentes/*.toml e build/claude-agentes/*.md; devolve os nomes escritos."""
+    escritos = []
+    for pasta, itens in zip(pastas_geradas(raiz), esperados(Path(raiz) / "build/atual", pessoais, tabela)):
+        escritos += gravar_gerados(pasta, itens)
+    return escritos
+
+
+def referencias_config(codex):
+    """Caminhos config_file registrados em [agents.*] no config.toml atual."""
+    if not codex:
+        return set()
+    codex = Path(codex)
+    texto = ler(codex / "config.toml")
+    referencias = set()
+    for chave, faixa in secoes(texto).items():
+        if len(chave) != 2 or chave[0] != "agents":
+            continue
+        cf = config_file_de(trecho_secao(texto, faixa))
+        if cf:
+            referencias.add(real(cf if os.path.isabs(cf) else codex / cf))
+    return referencias
+
+
+def limpar_gerados(raiz, pessoais, tabela, codex=None):
+    """Retira gerados sem registro ativo apontando para eles; só depois de retirados o link e o registro."""
+    referencias = referencias_config(codex)
+    for pasta, itens in zip(pastas_geradas(raiz), esperados(vendor(raiz), pessoais, tabela)):
+        for f in sobras(pasta, itens):
+            if real(f) in referencias:
+                print(f"aviso: gerado {f} continua referenciado no config.toml; mantido")
+            else:
+                f.unlink()
