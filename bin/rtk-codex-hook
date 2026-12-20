@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Hook PreToolUse do Codex: reescreve só comandos de leitura para o RTK.
+
+O `rtk hook codex` devolve permissionDecision=allow para tudo que reescreve, inclusive
+`git push --force` e `gh pr merge`. No Codex o rewrite só vale com allow, então este
+wrapper filtra: se o comando não for leitura simples, não emite nada e o Codex decide sozinho.
+"""
+import json, os, re, shlex, shutil, subprocess, sys
+
+RTK = shutil.which("rtk", path=f"{os.environ.get('PATH', '')}:/opt/homebrew/bin:/usr/local/bin")
+LEITURA_GIT = {"status", "diff", "log", "show", "ls-files", "blame", "rev-parse", "shortlog", "describe"}
+SIMPLES = {"ls", "tree", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff"}
+FILTROS = {"head", "tail", "wc", "sort", "uniq", "cut", "grep", "rg"}
+PROIBIDO_FIND = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+
+
+def leitura(cmd):
+    if re.search(r"[;&`<>\n]|\$\(|\|\|", cmd):
+        return False
+    partes = [p.strip() for p in cmd.split("|")]
+    for i, p in enumerate(partes):
+        try:
+            t = shlex.split(p)
+        except ValueError:
+            return False
+        if not t:
+            return False
+        if i > 0:
+            if t[0] not in FILTROS:
+                return False
+            continue
+        if t[0] == "git":
+            args = [a for a in t[1:] if not a.startswith("-")]
+            if not args or args[0] not in LEITURA_GIT or any(a.startswith("--output") for a in t):
+                return False
+        elif t[0] in SIMPLES:
+            if t[0] == "find" and PROIBIDO_FIND & set(t):
+                return False
+        else:
+            return False
+    return True
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        cmd = json.loads(raw)["tool_input"]["command"]
+    except Exception:
+        return
+    if not isinstance(cmd, str) or not leitura(cmd) or not RTK:
+        return
+    p = subprocess.run([RTK, "hook", "codex"], input=raw, capture_output=True, text=True, timeout=10)
+    if p.returncode == 0:
+        sys.stdout.write(p.stdout)
+
+
+main()

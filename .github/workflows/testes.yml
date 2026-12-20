@@ -1,0 +1,29 @@
+name: testes
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: python3 -m unittest discover -s tests
+      - name: instala num HOME vazio, confere e desfaz
+        run: |
+          export HOME="$RUNNER_TEMP/casa nova"
+          mkdir -p "$HOME"
+          bin/instalar
+          bin/instalar --apply
+          bin/instalar --check
+          bin/instalar --desfazer
+          test -z "$(git -C vendor/ecc status --porcelain)"

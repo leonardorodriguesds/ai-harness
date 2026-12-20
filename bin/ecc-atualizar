@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Atualiza o ECC (submódulo vendor/ecc) e refaz o build, os TOMLs e os plugins, com volta completa.
+
+  ecc-atualizar                    mostra a versão instalada e a última release
+  ecc-atualizar --apply [--versao vX.Y.Z]
+  ecc-atualizar --auto             MINOR/PATCH aplica; MAJOR só avisa
+  ecc-atualizar --voltar           volta à versão anterior sem rede, com o build já pronto
+
+Qualquer falha devolve submódulo, build/atual, TOMLs e plugins ao estado anterior, sem rede.
+"""
+import argparse
+import os
+import re
+import shutil
+import signal
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+RAIZ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RAIZ / "lib"))
+
+import cli  # noqa: E402
+import diario  # noqa: E402
+import nucleo  # noqa: E402
+import plano  # noqa: E402
+from nucleo import Erro, run  # noqa: E402
+
+
+def versao(tag):
+    return tuple(int(x) for x in re.findall(r"\d+", tag)[:3])
+
+
+def url(raiz):
+    v = nucleo.vendor(raiz)
+    for cmd in (["git", "-C", str(v), "config", "remote.origin.url"],
+                ["git", "config", "-f", str(raiz / ".gitmodules"), "submodule.vendor/ecc.url"]):
+        r = run(cmd)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    raise Erro("não achei a URL do ECC no submódulo nem em .gitmodules")
+
+
+def ultima(raiz):
+    r = run(["git", "ls-remote", "--tags", "--refs", url(raiz)])
+    tags = [l.split("refs/tags/")[1] for l in r.stdout.splitlines() if re.search(r"refs/tags/v\d+\.\d+\.\d+$", l)]
+    return max(tags, key=versao) if tags else None
+
+
+def tag_local(raiz, tag):
+    return run(["git", "-C", str(nucleo.vendor(raiz)), "rev-parse", "-q", "--verify", f"refs/tags/{tag}"]).returncode == 0
+
+
+def apagavel(pasta):
+    """Só um build nosso: nome vX.Y.Z, pasta de verdade e .pronto com a mesma tag."""
+    p = nucleo.pronto(pasta.parent.parent, pasta.name)
+    return bool(re.match(r"^v\d+\.\d+\.\d+$", pasta.name)) and not pasta.is_symlink() and pasta.is_dir() \
+        and bool(p) and p.get("tag") == pasta.name
+
+
+def passo(nome):
+    """Seams de teste: só provocam falha ou morte, sem salvar nada antes."""
+    if os.environ.get("HARNESS_FALHAR_EM") == nome:
+        raise Erro(f"falha injetada em {nome}")
+    if os.environ.get("HARNESS_MORRER_EM") == nome:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def git(raiz, *args):
+    r = run(["git", "-C", str(nucleo.vendor(raiz)), *args])
+    if r.returncode:
+        raise Erro(f"git {' '.join(args)} falhou: {r.stderr.strip()[:300]}")
+    return r
+
+
+def trocar(c, d, alvo, rede):
+    """A transação inteira entra no diário antes do checkout; qualquer falha (ou SIGKILL depois) a desfaz."""
+    raiz = c.raiz
+    if git(raiz, "status", "--porcelain").stdout.strip():
+        raise Erro("vendor/ecc está sujo; limpe ou descarte as mudanças antes")
+    origem = nucleo.tag_instalada(raiz)
+    atual = nucleo.atual(raiz)
+    pessoais = nucleo.agentes_pessoais(raiz / "agents/claude", c.overlay / "agents/claude" if c.overlay else None)
+    tomls = raiz / "build/codex-agentes"
+    op = {"tipo": "atualizacao", "origem": git(raiz, "rev-parse", "HEAD").stdout.strip(), "atual": atual,
+          "tomls": d.guardar(tomls) if tomls.is_dir() else None, "estado": "pendente"}
+    d.ops.append(op)
+    d.salvar()
+    idx = len(d.ops) - 1
+    try:
+        if rede and not tag_local(raiz, alvo):
+            git(raiz, "fetch", "--depth", "1", url(raiz), f"refs/tags/{alvo}:refs/tags/{alvo}")
+        passo("fetch")
+        git(raiz, "checkout", "-q", alvo)
+        passo("checkout")
+        if rede:
+            nucleo.preparar_build(raiz, alvo, pessoais, c.avisos)
+        elif not nucleo.pronto(raiz, alvo):
+            raise Erro(f"build/{alvo} não está pronto; sem rede não dá para refazê-lo")
+        passo("build")
+        nucleo.trocar_atual(raiz, alvo)
+        passo("atual")
+        nucleo.gerar_tomls(raiz, pessoais)
+        passo("tomls")
+        p = plano.Plano(c, d)
+        p.plugins()
+        diario.rodar(p.ops, c, d)
+        passo("plugins")
+        pendente = plano.planejar(plano.Ctx(raiz, c.overlay, None, c.sem_plugins), d, profundo=True)
+        falta = [cli.descrever(o) for o in pendente.ops] or pendente.c.pendencias
+        if falta:
+            raise Erro("instalar --check falhou: " + "; ".join(falta[:3]))
+        passo("check")
+    except BaseException as e:  # inclui Ctrl-C
+        restantes = []
+        falhas = diario.desfazer_ops(d.ops[idx:], c, d, restantes)
+        d.m["ops"] = d.ops[:idx] + diario.manter(d.ops[idx:], restantes)
+        d.salvar()
+        return origem, e, falhas
+    d.m["anterior"] = origem  # no mesmo salvamento que encerra a transação
+    del d.m["ops"][idx]  # a troca terminou: sai do diário (os plugins ficam, com o snapshot de cada um)
+    d.salvar()
+    return origem, None, []
+
+
+def principal():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--auto", action="store_true")
+    ap.add_argument("--voltar", action="store_true")
+    ap.add_argument("--versao")
+    ap.add_argument("--raiz", help="raiz do harness (para testes)")
+    a = ap.parse_args()
+    c = plano.Ctx(a.raiz or RAIZ)
+    escreve = a.apply or a.auto or a.voltar
+    d = diario.Diario(c.estado, escreve=escreve, proibidas=(c.raiz,))
+    if d.m.get("overlay"):
+        c.overlay = Path(d.m["overlay"])
+        if nucleo.dentro_de(c.estado, (c.overlay,)):
+            raise Erro(f"a pasta de estado {c.estado} fica dentro do overlay {c.overlay}")
+    c.sem_plugins = d.m.get("sem_plugins", False)
+    if escreve:  # recupera uma troca interrompida ANTES de ler a versão instalada
+        falhas = cli.abertas_desfeitas(c, d)
+        for f in falhas:
+            print(f"VOLTA INCOMPLETA: {f}", file=sys.stderr)
+        if falhas:
+            raise Erro("a recuperação de uma troca anterior falhou; nada novo foi escrito")
+    atual = nucleo.tag_instalada(c.raiz)
+    if not escreve:
+        alvo = ultima(c.raiz)
+        print(f"Instalada: {atual}\nÚltima release: {alvo or 'indisponível'}")
+        if d.abertas():
+            print("aviso: diário com operações interrompidas; rode instalar --apply")
+        return 0
+    if a.voltar:
+        alvo, rede = d.m.get("anterior"), False
+        if not alvo:
+            raise Erro("não há versão anterior guardada")
+    else:
+        alvo, rede = a.versao or ultima(c.raiz), True
+        if not alvo:
+            raise Erro("não consegui descobrir a última release")
+        if a.auto and not a.versao and versao(alvo) > versao(atual) and versao(alvo)[0] > versao(atual)[0]:
+            print(f"{alvo} é MAJOR sobre {atual}: pode quebrar a camada pessoal; revise e rode --apply --versao {alvo}")
+            return 0
+    if alvo == atual or (not a.voltar and versao(alvo) <= versao(atual) and not a.versao):
+        print(f"já está em {atual}")
+        return 0
+    origem, erro, falhas = trocar(c, d, alvo, rede)
+    for f in falhas:
+        print(f"VOLTA INCOMPLETA: {f}", file=sys.stderr)
+    if erro:
+        print(f"ERRO: {erro or type(erro).__name__}; voltei para {origem}" + (" (volta incompleta, veja acima)" if falhas else ""), file=sys.stderr)
+        return 130 if isinstance(erro, KeyboardInterrupt) else 1
+    if not a.voltar:
+        for pasta in sorted((c.raiz / "build").glob("v*")):
+            if pasta.name not in (alvo, origem) and apagavel(pasta) and versao(pasta.name) < versao(origem):
+                shutil.rmtree(pasta, ignore_errors=True)
+    d.salvar()
+    print(f"ECC {origem} -> {alvo}. O gitlink de vendor/ecc mudou: falta commitar no repositório da raiz.")
+    return 0
+
+
+def main():
+    try:
+        return principal()
+    except Erro as e:
+        return cli.principal_erro(e)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Liga ou desliga o hook do RTK no Claude Code, com simulação e backup.
+
+  rtk-hook check             roda a paridade (comando cru x reescrito) numa pasta temporária
+  rtk-hook                   simulação: diff de ~/.claude/settings.json e ~/.codex/hooks.json, não grava nada
+  rtk-hook --apply           roda a paridade e, se passar, grava os dois (backup .bak-rtk-<data>)
+  rtk-hook --remove          simulação da remoção do hook
+  rtk-hook --remove --apply  remove só a entrada do RTK (backup .bak-rtk-<data>)
+  --claude ou --codex        limita a um alvo. No Codex entra o wrapper rtk-codex-hook (só leitura)
+
+O hook é `rtk hook claude`: reescreve `git status` em `rtk git status` antes de rodar.
+Comando sem equivalente passa intacto. Regras deny e ask do settings.json seguem valendo.
+"""
+import difflib, json, os, shutil, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+ALVOS = {
+    "claude": (f"{HOME}/.claude/settings.json", "rtk hook claude", None),
+    "codex": (f"{HOME}/.codex/hooks.json", "rtk-codex-hook", f"{HOME}/.harness/bin/rtk-codex-hook"),
+}
+RTK = shutil.which("rtk")
+
+
+def sh(cmd, cwd):
+    p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=60)
+    return p.returncode, p.stdout + p.stderr
+
+
+def paridade():
+    """Cada comando roda cru e reescrito: o código de saída tem que bater e o filtro não pode recusar."""
+    d = tempfile.mkdtemp(prefix="rtk-paridade-")
+    sh("git init -q . && git config user.email t@t && git config user.name t && "
+       "printf 'a\\nb\\nc\\n' > a.txt && mkdir sub && printf 'x=1\\n' > sub/b.py && "
+       "git add . && git commit -qm base && printf 'a\\nB\\nc\\nnovo\\n' > a.txt", d)
+    open(f"{d}/test_x.py", "w").write(
+        "import unittest\nclass T(unittest.TestCase):\n"
+        "    def test_ok(self): pass\n    def test_falha(self): self.assertEqual(1, 2)\n")
+    casos = [
+        "git status", "git status --porcelain", "git diff", "git diff --stat", "git diff --name-only",
+        "git log -5", "git log --format=%H -2", "git branch -a", "git show HEAD --stat",
+        "git checkout naoexiste", "git diff naoexiste -- a.txt",
+        "ls -la", "ls sub", "ls naoexiste",
+        "find . -name '*.py'", "find . -name '*.py' -not -path './.git/*'",
+        "find . -type f -exec wc -l {} +", "find sub -maxdepth 1",
+        "grep -rn x .", "grep -rn naoexiste .", "grep -c a a.txt",
+        "cat a.txt", "cat naoexiste", "head -2 a.txt", "tail -2 a.txt", "wc -l a.txt",
+        "cat a.txt | head -1", "ls -la | head -3",
+        "python3 -m unittest", "python3 -c 'import sys; sys.exit(3)'",
+    ]
+    ruins, ok = [], 0
+    for c in casos:
+        p = subprocess.run([RTK, "rewrite", c], capture_output=True, text=True)
+        rew = p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else c
+        e0, o0 = sh(c, d)
+        e1, o1 = sh(rew, d)
+        recusa = "does not support" in o1 or "Use `find` directly" in o1
+        if (e0 == 0) != (e1 == 0) or recusa:
+            ruins.append((c, rew, e0, e1, o1.strip().splitlines()[:1]))
+        else:
+            ok += 1
+    shutil.rmtree(d, ignore_errors=True)
+    print(f"paridade: {ok}/{len(casos)} iguais no sucesso/falha (rtk {subprocess.run([RTK,'--version'],capture_output=True,text=True).stdout.strip()})")
+    for c, rew, e0, e1, o in ruins:
+        print(f"  DIVERGE: {c!r} -> {rew!r}  saída {e0}/{e1}  {o}")
+    return not ruins
+
+
+def carrega(SETTINGS):
+    with open(SETTINGS) as f:
+        raw = f.read()
+    return raw, json.loads(raw)
+
+
+def entradas(cfg, MARK):
+    return [(g, h) for g in cfg.get("hooks", {}).get("PreToolUse", []) for h in g.get("hooks", []) if MARK in h.get("command", "")]
+
+
+def novo(cfg, remover, MARK, CMD):
+    cfg = json.loads(json.dumps(cfg))
+    pre = cfg.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if remover:
+        for g in pre:
+            g["hooks"] = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
+        cfg["hooks"]["PreToolUse"] = [g for g in pre if g.get("hooks")]
+        if not cfg["hooks"]["PreToolUse"]:
+            del cfg["hooks"]["PreToolUse"]
+        if not cfg["hooks"]:
+            del cfg["hooks"]
+    elif not entradas(cfg, MARK):
+        pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": CMD}]})
+    return cfg
+
+
+def alvo_um(nome, remover, aplicar):
+    SETTINGS, MARK, CMD = ALVOS[nome]
+    CMD = CMD or f"{RTK} hook claude"
+    raw, cfg = carrega(SETTINGS)
+    alvo = json.dumps(novo(cfg, remover, MARK, CMD), indent=2, ensure_ascii=False) + ("\n" if raw.endswith("\n") else "")
+    diff = list(difflib.unified_diff(raw.splitlines(), alvo.splitlines(), f"{SETTINGS} (atual)", f"{SETTINGS} (novo)", lineterm=""))
+    if not diff:
+        print(f"[{nome}] nada a mudar: já está no estado pedido")
+        return
+    print(f"[{nome}]\n" + "\n".join(diff))
+    if not aplicar:
+        return
+    bak = f"{SETTINGS}.bak-rtk-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(SETTINGS, bak)
+    json.loads(alvo)
+    tmp = SETTINGS + ".tmp-rtk"
+    with open(tmp, "w") as f:
+        f.write(alvo)
+    os.replace(tmp, SETTINGS)
+    print(f"[{nome}] gravado. backup: {bak}")
+
+
+def main():
+    a = sys.argv[1:]
+    if not RTK:
+        sys.exit("rtk não está no PATH")
+    if a == ["check"]:
+        sys.exit(0 if paridade() else 1)
+    remover, aplicar = "--remove" in a, "--apply" in a
+    nomes = [n for n in ALVOS if f"--{n}" in a] or list(ALVOS)
+    if aplicar and not remover and not paridade():
+        sys.exit("abortado: a paridade falhou, nada foi gravado")
+    for n in nomes:
+        alvo_um(n, remover, aplicar)
+    print("\n" + ("gravado. Abra sessões novas; no Codex aprove o hook quando ele pedir confiança." if aplicar
+                  else "simulação: nada foi gravado. Repita com --apply para gravar (--claude ou --codex limita o alvo)."))
+
+
+main()

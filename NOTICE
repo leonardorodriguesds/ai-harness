@@ -1,0 +1,11 @@
+Este repositório usa o ECC (https://github.com/affaan-m/ECC), de Affaan Mustafa,
+sob licença MIT. O ECC entra como submódulo em vendor/ecc, com a licença completa
+em vendor/ecc/LICENSE.
+
+O bloco "Prompt Defense Baseline" dos agents em agents/claude/ e parte da
+estrutura deles vêm do ECC:
+
+  MIT License
+  Copyright (c) 2026 Affaan Mustafa
+
+O texto completo da licença MIT, igual para os dois projetos, está em LICENSE.

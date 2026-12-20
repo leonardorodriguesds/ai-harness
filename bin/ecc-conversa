@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Mostra como grafo a conversa entre os agentes de uma sessão do Claude Code ou do Codex.
+
+  ecc-conversa                 última sessão em que agentes conversaram; abre no navegador
+  ecc-conversa --lista         sessões recentes com conversa entre agentes
+  ecc-conversa <id ou .jsonl>  uma sessão específica (o começo do id basta)
+  ecc-conversa --nao-abrir     só gera o arquivo e mostra o caminho
+  ecc-conversa --gancho        para o evento Stop do Claude e do Codex: quando a equipe termina, mostra o link
+
+Só lê os registros que o Claude e o Codex já gravam: sem modelo, sem servidor, sem rede. O gancho nunca bloqueia. A página sai em
+~/.local/state/ai-harness/conversas/ e tem o texto das mensagens, então trate o arquivo como a própria sessão.
+O Codex cifra o texto entre agentes no registro: dele aparecem quem falou com quem, a hora e os relatórios finais.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+CLAUDE = HOME / ".claude/projects"
+CODEX = HOME / ".codex/sessions"
+SAIDA = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "ai-harness/conversas"
+DIAS = 14  # até onde procurar sem id
+PRINCIPAL = "sessão principal"
+ETIQUETAS = re.compile(r"\b(MUDA-PLANO|CONTESTA|DIAGNOSTICO|ACHADO|PRONTO|ACEITA|CORRIGIDO)\b")
+
+
+def linhas(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                yield e
+
+
+def mensagem(ts, de, para, tipo, texto, falhou=False):
+    return {"ts": ts, "de": de, "para": para, "tipo": tipo, "texto": texto, "falhou": falhou,
+            "etiquetas": ETIQUETAS.findall(texto[:60])[:1] if tipo == "mensagem" else []}  # só a que abre a mensagem
+
+
+def texto_de(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text")
+
+
+def nomes_unicos(pares):
+    """[(chave, nome)] -> {chave: nome}, numerando os repetidos."""
+    vistos, saida = {}, {}
+    for chave, nome in pares:
+        vistos[nome] = vistos.get(nome, 0) + 1
+        saida[chave] = nome if vistos[nome] == 1 else f"{nome} {vistos[nome]}"
+    return saida
+
+
+def ler_claude(path):
+    def inicio(sub):
+        return min((e["timestamp"] for e in linhas(sub) if e.get("timestamp")), default="")
+    subs = sorted((path.with_suffix("") / "subagents").rglob("agent-*.jsonl"), key=inicio)
+    metas = {}
+    for s in subs:
+        meta = s.with_suffix(".meta.json")
+        metas[s.stem[len("agent-"):]] = json.loads(meta.read_text()) if meta.exists() else {}
+    nomes = nomes_unicos((i, m.get("agentType") or "agente") for i, m in metas.items())
+    por_chamada = {m.get("toolUseId"): nomes[i] for i, m in metas.items()}
+    pais = {nomes[i]: nomes.get(m.get("parentAgentId"), PRINCIPAL) for i, m in metas.items()}
+    apelidos = {"main": PRINCIPAL, "team-lead": PRINCIPAL, **nomes}
+    arquivos = [(path, PRINCIPAL)] + [(s, nomes[s.stem[len("agent-"):]]) for s in subs]
+    chamadas, falhas, finais, cwd = {}, set(), [], None
+    for arq, dono in arquivos:
+        for e in linhas(arq):
+            cwd = cwd or e.get("cwd")
+            content = (e.get("message") or {}).get("content")
+            if e.get("type") not in ("assistant", "user") or not isinstance(content, list):  # há cópias em outros tipos de linha
+                continue
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use" and c.get("name") in ("SendMessage", "Agent", "Task", "SubagentHandback"):
+                    chamadas.setdefault(c["id"], (e.get("timestamp", ""), dono, c["name"], c.get("input") or {}))
+                    nome = (c.get("input") or {}).get("name")
+                    if nome and c["id"] in por_chamada:
+                        apelidos[nome] = por_chamada[c["id"]]
+                elif c.get("type") == "tool_result" and re.search(r'"success"\s*:\s*false', texto_de(c.get("content"))):
+                    falhas.add(c.get("tool_use_id"))
+            if e.get("type") == "assistant" and dono != PRINCIPAL and e["message"].get("stop_reason") == "end_turn":
+                if texto_de(content).strip():
+                    finais.append(mensagem(e.get("timestamp", ""), dono, pais[dono], "relatório", texto_de(content)))
+    # o relatório final sai por SubagentHandback, pelo último texto ou pelos dois: igual conta uma vez
+    entregas = {(dono, str(i.get("message", "")).strip()) for _, dono, f, i in chamadas.values() if f == "SubagentHandback"}
+    msgs = [m for m in finais if (m["de"], m["texto"].strip()) not in entregas]
+    for cid, (ts, dono, ferramenta, i) in chamadas.items():
+        if ferramenta == "SendMessage":
+            corpo = i.get("message")
+            corpo = corpo if isinstance(corpo, str) else json.dumps(corpo, ensure_ascii=False)
+            para = str(i.get("to", "?"))
+            msgs.append(mensagem(ts, dono, apelidos.get(para, para), "mensagem", corpo, cid in falhas))
+        elif ferramenta == "SubagentHandback":
+            msgs.append(mensagem(ts, dono, pais.get(dono, PRINCIPAL), "relatório", str(i.get("message", ""))))
+        elif cid in por_chamada:
+            msgs.append(mensagem(ts, dono, por_chamada[cid], "abertura", str(i.get("prompt", ""))))
+    return {"origem": "Claude", "id": path.stem, "cwd": cwd or "", "msgs": msgs}
+
+
+def meta_codex(path):
+    e = next(linhas(path), {})
+    p = e.get("payload") or {}
+    src = p.get("source")
+    spawn = ((src.get("subagent") or {}) if isinstance(src, dict) else {})
+    spawn = spawn.get("thread_spawn") if isinstance(spawn, dict) else None
+    return p.get("id"), p.get("cwd") or "", spawn or {}
+
+
+def indice_codex(desde):
+    """Devolve ({id: (arquivo, cwd, dados do agente)}, função que acha a sessão principal de um id)."""
+    metas = {}
+    for p in CODEX.glob("*/*/*/rollout-*.jsonl"):
+        if p.stat().st_mtime >= desde:
+            i, cwd, spawn = meta_codex(p)
+            if i:
+                metas[i] = (p, cwd, spawn)
+
+    def raiz(i):
+        vistos = set()
+        while i in metas and metas[i][2].get("parent_thread_id") and i not in vistos:
+            vistos.add(i)
+            i = metas[i][2]["parent_thread_id"]
+        return i
+    return metas, raiz
+
+
+def ler_codex(principal, metas, raiz):
+    membros = [i for i in metas if raiz(i) == principal]
+    papeis = {"/root": PRINCIPAL}
+    for i in membros:
+        s = metas[i][2]
+        if s.get("agent_path"):
+            nome, papel = s["agent_path"].replace("/root/", "", 1), s.get("agent_role")
+            papeis[s["agent_path"]] = f"{nome} ({papel})" if papel and nome not in papel else nome
+    vistos = {}
+    for i in membros:
+        for e in linhas(metas[i][0]):
+            p = e.get("payload") or {}
+            if p.get("type") != "agent_message" or p.get("id") in vistos:
+                continue
+            partes = p.get("content") or []
+            cab = "\n".join(c.get("text", "") for c in partes if c.get("type") == "input_text")
+            cifrado = any(c.get("type") == "encrypted_content" for c in partes)
+            tipo = "abertura" if "Message Type: NEW_TASK" in cab and p.get("author") == "/root" else "mensagem"
+            corpo = cab.split("Payload:", 1)[-1].strip()
+            if not cifrado:
+                tipo = "relatório"
+            de, para = p.get("author", "?"), p.get("recipient", "?")
+            vistos[p.get("id")] = mensagem(e.get("timestamp", ""), papeis.get(de, de), papeis.get(para, para), tipo,
+                                           corpo if not cifrado else "(texto cifrado pelo Codex no registro)")
+    cwd = metas[principal][1] if principal in metas else ""
+    return {"origem": "Codex", "id": principal, "cwd": cwd, "msgs": list(vistos.values())}
+
+
+def conversou(sessao):
+    """Troca direta: pelo menos uma mensagem em que nenhum dos lados é a sessão principal."""
+    return any(m["tipo"] == "mensagem" and PRINCIPAL not in (m["de"], m["para"]) for m in sessao["msgs"])
+
+
+def recentes(desde):
+    """Sessões com conversa entre agentes, da mais nova para a mais antiga, lidas sob demanda."""
+    itens = []
+    for d in CLAUDE.glob("*/*/subagents"):
+        principal = d.parent.with_suffix(".jsonl")
+        if principal.exists():
+            quando = max([principal.stat().st_mtime] + [f.stat().st_mtime for f in d.glob("agent-*.jsonl")])
+            if quando >= desde:
+                itens.append((quando, ler_claude, (principal,)))
+    metas, raiz = indice_codex(desde)
+    grupos = {}
+    for i, (p, _, spawn) in metas.items():
+        if spawn:
+            grupos[raiz(i)] = max(grupos.get(raiz(i), 0), p.stat().st_mtime)
+    itens += [(t, ler_codex, (i, metas, raiz)) for i, t in grupos.items()]
+    for quando, ler, args in sorted(itens, key=lambda x: -x[0]):
+        s = ler(*args)
+        if conversou(s):
+            yield quando, s
+
+
+def achar(alvo, desde=0):
+    p = Path(alvo).expanduser()
+    if p.is_file():
+        if "subagents" in p.parts:
+            p = p.parent.parent.with_suffix(".jsonl")
+        if str(CODEX) not in str(p.resolve()):
+            return ler_claude(p)
+        alvo = meta_codex(p)[0]
+    for p in CLAUDE.glob(f"*/{alvo}*.jsonl"):
+        return ler_claude(p)
+    metas, raiz = indice_codex(desde)
+    for i in metas:
+        if i.startswith(alvo):
+            return ler_codex(raiz(i), metas, raiz)
+    return None
+
+
+PAGINA = r"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Conversa entre agentes</title><style>
+:root{color-scheme:light dark;--f:light-dark(#f7f7f5,#191a1c);--c:light-dark(#fff,#232528);--t:light-dark(#1d1f21,#e8e8e6);--m:light-dark(#5d6166,#a2a7ad);--b:light-dark(#dcdcd8,#3a3d41);--s:light-dark(#2257c4,#86acff)}
+*{box-sizing:border-box}body{margin:0;background:var(--f);color:var(--t);font:15px/1.5 system-ui,sans-serif}
+header{padding:16px 20px 8px}h1{font-size:19px;margin:0}header p{margin:2px 0;color:var(--m);overflow-wrap:anywhere}
+main{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;padding:8px 20px 24px}
+section{background:var(--c);border:1px solid var(--b);border-radius:8px;padding:12px;min-width:0}
+#g{position:sticky;top:8px;align-self:start}svg{width:100%;height:auto;display:block}
+#lista{max-height:calc(100vh - 120px);overflow:auto}
+.barra{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-bottom:8px;color:var(--m)}
+button{font:inherit;color:var(--t);background:none;border:1px solid var(--b);border-radius:6px;padding:3px 10px;cursor:pointer}
+button:focus-visible,summary:focus-visible,.no:focus-visible,.ar:focus-visible{outline:2px solid var(--s)}
+.no,.ar{cursor:pointer}.no rect{fill:var(--c);stroke:var(--m);stroke-width:1.5}.no text{fill:var(--t);font-size:13px;text-anchor:middle}
+.ar path.l{fill:none;stroke:var(--m)}.ar path.h{fill:none;stroke:transparent;stroke-width:18}.ar text{fill:var(--t);font-size:13px;font-weight:600;text-anchor:middle;paint-order:stroke;stroke:var(--c);stroke-width:5px}
+.ar.x path.l{stroke-dasharray:5 5;opacity:.6}.sel path.l,.sel rect{stroke:var(--s)!important}.ap{opacity:.2}
+details{border-top:1px solid var(--b);padding:8px 0}summary{cursor:pointer}summary .p{color:var(--m);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.e{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:0 5px;font-size:12px;margin-left:6px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,monospace;margin:8px 0 0}.f{color:light-dark(#b3261e,#ff8a80)}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr);padding:8px 12px 24px}#g{position:static}#lista{max-height:none}}
+</style></head><body><header><h1>Conversa entre agentes</h1><p id="r"></p><p id="o"></p></header><main>
+<section id="g"><div class="barra"><label><input type="checkbox" id="x"> mostrar aberturas e relatórios</label><button id="z" hidden>limpar seleção</button></div><svg id="svg" viewBox="0 0 640 500" role="group" aria-label="Grafo da conversa"></svg><p class="barra">A seta vai de quem fala para quem ouve. O número é a quantidade de mensagens. Clique numa seta ou num agente para filtrar.</p></section>
+<section id="lista" aria-live="polite"></section></main>
+<script id="d" type="application/json">__DADOS__</script><script>
+const D=JSON.parse(document.getElementById('d').textContent),$=i=>document.getElementById(i),NS='http://www.w3.org/2000/svg';
+let filtro=null;const P='sessão principal';
+const el=(n,a={},t)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e};
+const h=(n,c,t)=>{const e=document.createElement(n);if(c)e.className=c;if(t!=null)e.textContent=t;return e};
+const cor={'CONTESTA':'light-dark(#a04a00,#ffb169)','MUDA-PLANO':'light-dark(#8a2aa8,#e0a0f5)','ACEITA':'light-dark(#1c7a3d,#7fd89b)','PRONTO':'light-dark(#1c7a3d,#7fd89b)'};
+const hora=t=>t?new Date(t).toLocaleTimeString('pt-BR'):'';
+const visiveis=()=>D.msgs.filter(m=>$('x').checked||m.tipo==='mensagem');
+const passa=m=>!filtro||(filtro.no?m.de===filtro.no||m.para===filtro.no:m.de===filtro.de&&m.para===filtro.para);
+const ativar=(e,f)=>{e.addEventListener('click',f);e.addEventListener('keydown',v=>{if(v.key==='Enter'||v.key===' '){v.preventDefault();f()}})};
+const nos=[...new Set(D.msgs.flatMap(m=>[m.de,m.para]))].sort((a,b)=>(b===P)-(a===P));
+const N=nos.length,larg=n=>Math.min(250,Math.max(96,n.length*7.4+22)),alt=34;
+const pos=Object.fromEntries(nos.map((n,i)=>{const a=-Math.PI/2+i*2*Math.PI/N,w=larg(n)/2;return[n,[Math.max(w+4,Math.min(636-w,320+235*Math.cos(a))),250+205*Math.sin(a)]]}));
+const borda=(n,q)=>{const[x,y]=pos[n],dx=q[0]-x,dy=q[1]-y,k=Math.min((larg(n)/2+5)/Math.max(1e-6,Math.abs(dx)),(alt/2+5)/Math.max(1e-6,Math.abs(dy)));return[x+dx*k,y+dy*k]};
+function desenhar(){const s=$('svg');s.replaceChildren();const df=el('defs'),mk=el('marker',{id:'p',viewBox:'0 0 10 10',refX:9,refY:5,markerWidth:9,markerHeight:9,markerUnits:'userSpaceOnUse',orient:'auto'});mk.append(el('path',{d:'M0 0L10 5L0 10z',fill:'context-stroke'}));df.append(mk);s.append(df);
+const ars={};visiveis().forEach(m=>{const k=JSON.stringify([m.de,m.para]);(ars[k]??=[]).push(m)});
+const rot=[];for(const k in ars){const[a,b]=JSON.parse(k);if(a===b)continue;const ms=ars[k],A=pos[a],B=pos[b],dx=B[0]-A[0],dy=B[1]-A[1],L=Math.hypot(dx,dy)||1,o=34,C=[(A[0]+B[0])/2-dy/L*o,(A[1]+B[1])/2+dx/L*o],i=borda(a,C),f=borda(b,C);
+const d=`M${i}Q${C} ${f}`,so=ms.every(m=>m.tipo!=='mensagem'),on=ms.some(passa),sel=filtro&&filtro.de===a&&filtro.para===b;
+const g=el('g',{class:'ar'+(so?' x':'')+(on?'':' ap')+(sel?' sel':''),tabindex:0,role:'button','aria-label':`${a} para ${b}: ${ms.length}`});
+g.append(el('path',{class:'l',d,'stroke-width':Math.min(6,1.2+ms.length*.5),'marker-end':'url(#p)'}),el('path',{class:'h',d}));
+const t=el('text',{x:(i[0]+2*C[0]+f[0])/4,y:(i[1]+2*C[1]+f[1])/4+4},ms.length);g.append(t);g.append(el('title',{},`${a} → ${b}: ${ms.length}`));
+ativar(g,()=>{filtro=sel?null:{de:a,para:b};tudo()});s.append(g)}
+nos.forEach(n=>{const[x,y]=pos[n],w=larg(n),on=!filtro||(filtro.no?visiveis().some(m=>passa(m)&&(m.de===n||m.para===n)):n===filtro.de||n===filtro.para),sel=filtro&&filtro.no===n;
+const g=el('g',{class:'no'+(on?'':' ap')+(sel?' sel':''),tabindex:0,role:'button','aria-label':n});g.append(el('rect',{x:x-w/2,y:y-alt/2,width:w,height:alt,rx:7}),el('text',{x,y:y+4.5},n.length>31?n.slice(0,30)+'…':n),el('title',{},n));ativar(g,()=>{filtro=sel?null:{no:n};tudo()});s.append(g)})}
+function listar(){const l=$('lista');l.replaceChildren();const v=visiveis().filter(passa);l.append(h('div','barra',`${v.length} em ordem de hora`));
+v.forEach(m=>{const d=h('details'),s=h('summary');s.append(h('b','',`${m.de} → ${m.para}`));(m.etiquetas.length?m.etiquetas:m.tipo==='mensagem'?[]:[m.tipo]).forEach(e=>{const b=h('span','e',e);b.style.color=cor[e]||'var(--m)';s.append(b)});if(m.falhou)s.append(h('span','e f','não entregue'));
+s.append(h('span','p',`${hora(m.ts)}  ${m.texto.slice(0,160).replace(/\s+/g,' ')}`));d.append(s,h('pre','',m.texto));l.append(d)})}
+function tudo(){$('z').hidden=!filtro;desenhar();listar()}
+const dir=D.msgs.filter(m=>m.tipo==='mensagem'),quando=D.msgs[0]?new Date(D.msgs[0].ts).toLocaleString('pt-BR'):'';
+$('r').textContent=`${D.origem} · ${quando} · ${N-1} agentes · ${dir.length} mensagens, ${dir.filter(m=>m.de!==P&&m.para!==P).length} direto entre agentes`;$('o').textContent=`${D.cwd} · sessão ${D.id}`;
+$('x').onchange=()=>tudo();$('z').onclick=()=>{filtro=null;tudo()};tudo();
+</script></body></html>"""
+
+
+def pagina(sessao):
+    # `<` escapado: o texto das mensagens não pode fechar a tag script nem virar HTML.
+    return PAGINA.replace("__DADOS__", json.dumps(sessao, ensure_ascii=False).replace("<", "\\u003c"))
+
+
+def salvar(sessao):
+    """Grava a página; devolve (arquivo, se mudou desde a última vez)."""
+    sessao["msgs"].sort(key=lambda m: m["ts"])
+    SAIDA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dest, html = SAIDA / f"{sessao['id']}.html", pagina(sessao)
+    if dest.exists() and dest.read_text(encoding="utf-8") == html:
+        return dest, False
+    dest.touch(mode=0o600)
+    dest.write_text(html, encoding="utf-8")
+    return dest, True
+
+
+def gancho():
+    """Aviso de fim de turno. `systemMessage` aparece para a pessoa e não entra na conversa do modelo."""
+    entrada = json.load(sys.stdin)
+    if any(t.get("type") in ("subagent", "teammate") for t in entrada.get("background_tasks") or []):
+        return  # a equipe ainda trabalha; outro Stop vem depois
+    path = Path(entrada["transcript_path"])
+    if str(CODEX) not in str(path) and not path.with_suffix("").joinpath("subagents").is_dir():
+        return
+    sessao = achar(str(path), time.time() - DIAS * 86400)
+    trocas = [m for m in sessao["msgs"] if m["tipo"] == "mensagem"] if sessao else []
+    if not trocas:
+        return
+    dest, mudou = salvar(sessao)
+    if mudou:
+        agentes = {n for m in sessao["msgs"] for n in (m["de"], m["para"])} - {PRINCIPAL}
+        print(json.dumps({"systemMessage": f"Conversa entre agentes ({len(agentes)} agentes, {len(trocas)} mensagens): "
+                                           f"{dest.as_uri()}"}, ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("sessao", nargs="?")
+    ap.add_argument("--lista", action="store_true")
+    ap.add_argument("--nao-abrir", action="store_true")
+    ap.add_argument("--gancho", action="store_true")
+    args = ap.parse_args()
+    if args.gancho:
+        try:
+            gancho()
+        except Exception as e:  # um relatório nunca pode atrapalhar a sessão
+            print(f"ecc-conversa: {type(e).__name__}: {e}", file=sys.stderr)
+        return 0
+    desde = time.time() - DIAS * 86400
+
+    if args.lista:
+        for n, (quando, s) in enumerate(recentes(desde)):
+            if n == 15:
+                break
+            diretas = sum(m["tipo"] == "mensagem" for m in s["msgs"])
+            print(f"{datetime.fromtimestamp(quando):%d/%m %H:%M}  {s['origem']:6}  {diretas:3} mensagens  "
+                  f"{s['id'][:18]}  {Path(s['cwd']).name}")
+        return 0
+
+    sessao = achar(args.sessao) if args.sessao else next((s for _, s in recentes(desde)), None)
+    if not sessao or not sessao["msgs"]:
+        print("Nenhuma conversa entre agentes encontrada." if not args.sessao else f"Sem agentes em {args.sessao}.")
+        return 1
+    dest, _ = salvar(sessao)
+    print(dest)
+    if not args.nao_abrir:
+        subprocess.run(["open", str(dest)])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

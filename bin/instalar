@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Instala o harness (skills, agents, instruções, hooks, plugins do ECC) no Claude Code e no Codex.
+
+  instalar              simula; não escreve nada
+  instalar --apply      executa, com diário e backup; falha no meio desfaz tudo
+  instalar --check      sai com 1 se algo falta ou diverge
+  instalar --desfazer   devolve cada destino ao estado anterior, preservando o que você mudou depois
+
+Opções: --overlay DIR (lembrado), --migrar-de DIR, --sem-plugins.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+RAIZ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RAIZ / "lib"))
+
+import cli  # noqa: E402
+import diario  # noqa: E402
+import nucleo  # noqa: E402
+import plano  # noqa: E402
+from nucleo import Erro  # noqa: E402
+
+
+def desfazer(c, d):
+    ops = list(d.ops)
+    if not ops:
+        print("nada a desfazer")
+        return 0
+    restantes = []
+    falhas = diario.desfazer_ops(ops, c, d, restantes)
+    d.m["ops"] = diario.manter(ops, restantes)  # o que falhou fica no diário, para repetir a volta
+    d.salvar()
+    print(f"{len(ops) - len(restantes)} operação(ões) desfeita(s)")
+    for f in falhas:
+        print(f"VOLTA INCOMPLETA: {f}", file=sys.stderr)
+    if restantes:
+        print(f"{len(restantes)} operação(ões) ficaram no diário ({d.arq}); resolva a falha acima e rode --desfazer de novo",
+              file=sys.stderr)
+    return 1 if falhas else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--desfazer", action="store_true")
+    ap.add_argument("--overlay")
+    ap.add_argument("--migrar-de")
+    ap.add_argument("--sem-plugins", action="store_true", help="não mexe nos plugins (lembrado)")
+    ap.add_argument("--com-plugins", action="store_true", help="volta a cuidar dos plugins")
+    ap.add_argument("--raiz", help="raiz do harness (para testes); padrão: a pasta deste script")
+    a = ap.parse_args()
+    try:
+        raiz = a.raiz or RAIZ
+        c = plano.Ctx(raiz, a.overlay, a.migrar_de, a.sem_plugins)
+        d = diario.Diario(c.estado, escreve=a.apply or a.desfazer, proibidas=(c.raiz, c.overlay))
+        c.sem_plugins = a.sem_plugins or (d.m.get("sem_plugins", False) and not a.com_plugins)
+        if not a.overlay and d.m.get("overlay"):
+            c.overlay = Path(d.m["overlay"])
+        if nucleo.dentro_de(c.estado, (c.overlay,)):
+            raise Erro(f"a pasta de estado {c.estado} fica dentro do overlay {c.overlay}")
+        if c.overlay and not c.overlay.is_dir():
+            raise Erro(f"overlay {c.overlay} não é uma pasta")
+        if a.desfazer:
+            return desfazer(c, d)
+        if a.apply:
+            p, ops, falhas, erro = cli.aplicar(c, d)
+            cli.relatar_conflitos(c)
+            for f in falhas:
+                print(f"VOLTA INCOMPLETA: {f}", file=sys.stderr)
+            if erro:
+                print(f"ERRO: {erro or type(erro).__name__}; tudo o que esta execução fez foi desfeito", file=sys.stderr)
+                return 130 if isinstance(erro, KeyboardInterrupt) else 1
+            print(f"{len(ops)} operação(ões) executada(s)" + ("" if ops else " (nada a fazer)"))
+            if (c.codex / "hooks.json").exists():
+                print("aviso: se o Codex pedir, aprove o hook em /hooks")
+            return 1 if falhas else 0
+        p = plano.planejar(c, d, profundo=a.check)
+        modo = "VERIFICAÇÃO" if a.check else "SIMULAÇÃO (nada foi alterado; rode com --apply)"
+        print(f"== {modo}")
+        for l in c.pendencias:
+            print(f"falta: {l}")
+        for o in p.ops:
+            print(f"falta: {cli.descrever(o)}")
+        cli.relatar_conflitos(c)
+        if a.check:
+            if (c.codex / "hooks.json").exists():
+                print("aviso: o hook do Codex pode estar por aprovar em /hooks")
+            return 1 if (p.ops or c.pendencias or d.abertas()) else 0
+        return 0
+    except Erro as e:
+        return cli.principal_erro(e)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
